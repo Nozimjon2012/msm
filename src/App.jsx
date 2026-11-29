@@ -188,11 +188,6 @@ const LOGIN_CSS = `
 @keyframes ml-spin{to{transform:rotate(360deg)}}
 @keyframes ml-draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 @keyframes ml-expand{from{transform:scale(1)}to{transform:scale(var(--k))}}
-@media (prefers-reduced-motion: reduce){
-  .ml-root,.ml-root *{animation:none !important;transition:none !important}
-  .ml-bubbles,.ml-ring,.ml-blob{display:none !important}
-  .ml-spin{animation:ml-spin 1.6s linear infinite !important}
-}
 `;
 
 function LoginPage({ onLogin }) {
@@ -214,7 +209,7 @@ function LoginPage({ onLogin }) {
   const caretRef = useRef(null);
   const timers = useRef([]);
   const later = (fn, ms) => { const id = setTimeout(fn, ms); timers.current.push(id); return id; };
-  const reduced = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reduced = false; // animatsiyalar telefon sozlamasidan qat'i nazar doim yoniq
   const isNarrow = typeof window !== "undefined" && window.innerWidth < 768;
   const bubbles = isNarrow ? LOGIN_BUBBLES.filter((_, i) => i % 7 !== 3) : LOGIN_BUBBLES;
 
@@ -1205,10 +1200,6 @@ const FLOW_CSS = `
 @keyframes fl-pop{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:scale(1)}}
 @keyframes fl-in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 @keyframes fl-slide{from{opacity:0;transform:translateX(34px)}to{opacity:1;transform:none}}
-@media (prefers-reduced-motion: reduce){
-  .fl-root,.fl-root *{animation:none !important;transition:none !important}
-  .fl-conf{display:none}
-}
 `;
 const TOUR_AGENT = [
   { i: "🛒", t: "Buyurtma berish", d: "Mijozni tanlang, mahsulotlarni qo'shing va buyurtmani yuboring. Yuborilgan buyurtmalar «Buyurtmalarim» bo'limida ko'rinadi." },
@@ -1514,9 +1505,6 @@ body{transition:background-color .35s ease}
 @keyframes msm-slide-down{from{opacity:0;transform:translateY(-30px)}}
 @keyframes msm-slide-up{from{opacity:0;transform:translateY(60px)}}
 @keyframes msm-fade-left{from{opacity:0;transform:translateX(-14px)}}
-@media (prefers-reduced-motion: reduce){
-  .msm-app,.msm-app *{animation-duration:.001ms !important;animation-delay:0s !important;animation-iteration-count:1 !important;transition-duration:.001ms !important;scroll-behavior:auto !important}
-}
 `;
 function MotionStyles() { return <style>{MOTION_CSS}</style>; }
 // Bo'limlar almashganda yangi sahifa animatsiya bilan chiqadi va tepaga qaytadi
