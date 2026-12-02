@@ -169,6 +169,8 @@ const LOGIN_CSS = `
 .ml-spin{width:22px;height:22px;border-radius:50%;border:3px solid rgba(255,255,255,.35);border-top-color:#fff;animation:ml-spin .75s linear infinite}
 .ml-check{stroke-dasharray:1;stroke-dashoffset:0;animation:ml-draw .55s .05s ease-out both}
 .ml-expand{position:fixed;z-index:60;width:40px;height:40px;border-radius:50%;pointer-events:none;animation:ml-expand .65s cubic-bezier(.7,0,.2,1) forwards}
+.ml-notice{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:rgba(251,191,36,.14);border:1px solid rgba(251,191,36,.45);font-size:13px;font-weight:700;color:#FDE68A;line-height:1.5}
+.ml-wait{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:rgba(30,111,255,.16);border:1px solid rgba(96,165,250,.5);font-size:13px;font-weight:700;color:#BFDBFE;line-height:1.5}
 .ml-forgot{display:block;width:100%;margin-top:16px;background:none;border:none;color:#93C5FD;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;text-decoration:underline;text-underline-offset:3px;animation:ml-fade .7s 1.8s both}
 .ml-fover{position:fixed;inset:0;z-index:40;background:rgba(2,6,23,.72);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:16px;animation:ml-fade .25s both}
 .ml-fcard{width:100%;max-width:400px;max-height:92vh;overflow-y:auto;background:rgba(15,23,42,.97);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:20px;box-shadow:0 24px 70px rgba(0,0,0,.6);animation:ml-cardup .4s both}
@@ -204,6 +206,9 @@ function LoginPage({ onLogin }) {
   const dbUsersRef = useRef([]);
   const usersLoadedRef = useRef(false);
   const [showForgot, setShowForgot] = useState(false);
+  const [notice, setNotice] = useState(() => popLogoutNotice());
+  const [waiting, setWaiting] = useState(null);   // { reqKey, status } — qurilma ruxsati kutilmoqda
+  const pendingLoginRef = useRef(null);
   const phoneRef = useRef(null);
   const btnRef = useRef(null);
   const caretRef = useRef(null);
@@ -249,18 +254,20 @@ function LoginPage({ onLogin }) {
   const findUser = async (d9, pw) => {
     let list = dbUsersRef.current;
     let loaded = usersLoadedRef.current;
+    let markers = {};
     try {
       const snap = await Promise.race([get(ref(db, "users")), new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 6000))]);
       const d = snap.val();
       list = d ? Object.entries(d).map(([k, v]) => ({ ...v, _key: k })) : [];
       loaded = true;
+      try { markers = (await get(ref(db, "staticMigrated"))).val() || {}; } catch {}
     } catch {}
     const dbHit = list.find(x => phoneLast9(x.phone) === d9 && x.password === pw);
     if (dbHit) return dbHit;
     const st = staticAdmins.find(a => phoneLast9(a.phone) === d9 && a.password === pw);
     if (!st) return null;
     // Statik admin avval bazaga ko'chirilgan bo'lsa (parol yoki telefon o'zgargan), eski parol endi ishlamaydi
-    if (list.some(x => x.migratedFrom === "static-" + st.id)) return null;
+    if (list.some(x => x.migratedFrom === "static-" + st.id) || markers["static-" + st.id]) return null;
     if (loaded && !list.some(x => phoneLast9(x.phone) === d9)) {
       try {
         const r = await push(ref(db, "users"), { name: st.name, phone: st.phone, password: st.password, role: st.role, createdAt: todayYMD(), migratedFrom: "static-" + st.id });
@@ -303,7 +310,66 @@ function LoginPage({ onLogin }) {
     setDigits(next);
   };
 
-  const canSubmit = digits.length === 9 && pass.length > 0 && phase === "idle" && !blocked && lockLeft === 0;
+  const canSubmit = digits.length === 9 && pass.length > 0 && phase === "idle" && !blocked && lockLeft === 0 && !waiting;
+  // Muvaffaqiyatli kirish: sessiya yoziladi, tugma yashil bo'ladi, ekran kengayib panelga o'tadi
+  const finishLogin = (u) => {
+    loginGuardWrite({ fails: 0, until: 0 });
+    setNotice(""); setErr("");
+    if (u._key) {
+      try { update(ref(db, `users/${u._key}`), { lastLogin: new Date().toISOString() }).catch(() => {}); } catch {}
+      registerSession(u);
+      if (u.migratedFrom) { try { set(ref(db, `staticMigrated/${u.migratedFrom}`), true).catch(() => {}); } catch {} }
+    }
+    setPhase("success");
+    later(() => {
+      if (reduced) { onLogin(u); return; }
+      const b = btnRef.current ? btnRef.current.getBoundingClientRect() : null;
+      const x = b ? b.left + b.width / 2 : window.innerWidth / 2;
+      const y = b ? b.top + b.height / 2 : window.innerHeight / 2;
+      const far = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+      setExpand({ x, y, k: Math.ceil(far / 20) + 2 });
+      setPhase("expand");
+      later(() => onLogin(u), 650);
+    }, reduced ? 200 : 950);
+  };
+  // Avval chiqarilgan qurilma qayta kirmoqchi: egaga ruxsat so'rovi yuboriladi
+  const startAccessRequest = async (u, pw) => {
+    const did = getDeviceId();
+    try {
+      const snap = await get(ref(db, "accessRequests"));
+      const all = snap.val() || {};
+      let rk = Object.keys(all).find(k => all[k].userKey === u._key && all[k].deviceId === did && all[k].status === "pending");
+      if (!rk) {
+        const r = await push(ref(db, "accessRequests"), { userKey: u._key, userName: u.name || "", role: u.role || "", deviceId: did, device: getDeviceInfo(), status: "pending", createdAt: new Date().toISOString() });
+        rk = r.key;
+        fetchIpGeo().then(g => { if (g) update(ref(db, `accessRequests/${rk}`), { ip: g.ip || "", city: g.city || "", country: g.country || "" }).catch(() => {}); }).catch(() => {});
+      }
+      pendingLoginRef.current = { u, pw };
+      setPass(""); setPhase("idle");
+      setWaiting({ reqKey: rk, status: "pending" });
+    } catch { setErr("So'rovni yuborib bo'lmadi. Internetni tekshirib qayta urinib ko'ring"); setPhase("idle"); }
+  };
+  // Ega javobini kutish: ruxsat bo'lsa avtomatik kiradi
+  useEffect(() => {
+    if (!waiting || !waiting.reqKey) return;
+    const off = onValue(ref(db, `accessRequests/${waiting.reqKey}`), async (snap) => {
+      const v = snap.val();
+      if (!v) { setWaiting(null); setErr("So'rov bekor qilindi"); return; }
+      if (v.status === "denied") { setWaiting(w => (w ? { ...w, status: "denied" } : w)); return; }
+      if (v.status === "approved") {
+        const pl = pendingLoginRef.current;
+        if (!pl) return;
+        pendingLoginRef.current = null;
+        try {
+          const cur = (await get(ref(db, `users/${pl.u._key}`))).val();
+          setWaiting(null);
+          if (!cur || cur.password !== pl.pw) { setErr("Hisob ma'lumotlari o'zgargan. Qayta kiring"); return; }
+          finishLogin({ ...cur, _key: pl.u._key });
+        } catch { setWaiting(null); setErr("Kirib bo'lmadi. Qayta urinib ko'ring"); }
+      }
+    }, () => {});
+    return () => off();
+  }, [waiting && waiting.reqKey]);
   const submit = () => {
     if (!canSubmit) return;
     setErr(""); setPhase("loading");
@@ -323,19 +389,16 @@ function LoginPage({ onLogin }) {
         setPass(""); setPhase("idle"); setShaking(true); later(() => setShaking(false), 520);
         return;
       }
-      loginGuardWrite({ fails: 0, until: 0 });
-      if (u._key) { try { update(ref(db, `users/${u._key}`), { lastLogin: new Date().toISOString() }).catch(() => {}); } catch {} }
-      setPhase("success");
-      later(() => {
-        if (reduced) { onLogin(u); return; }
-        const b = btnRef.current ? btnRef.current.getBoundingClientRect() : null;
-        const x = b ? b.left + b.width / 2 : window.innerWidth / 2;
-        const y = b ? b.top + b.height / 2 : window.innerHeight / 2;
-        const far = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
-        setExpand({ x, y, k: Math.ceil(far / 20) + 2 });
-        setPhase("expand");
-        later(() => onLogin(u), 650);
-      }, reduced ? 200 : 950);
+      if (u._key) {
+        const did = getDeviceId();
+        if (did) {
+          try {
+            const sv = (await get(ref(db, `sessions/${u._key}/${did}`))).val();
+            if (sv && sv.revoked) { await startAccessRequest(u, pass); return; }
+          } catch {}
+        }
+      }
+      finishLogin(u);
     }, reduced ? 150 : 650);
   };
 
@@ -385,6 +448,13 @@ function LoginPage({ onLogin }) {
         <div className="ml-card">
           <h2 className="ml-h2 ml-field ml-f1">Tizimga kirish</h2>
 
+          {notice && <div className="ml-notice">{notice}</div>}
+          {waiting && (
+            <div className={waiting.status === "denied" ? "ml-block" : "ml-wait"}>
+              {waiting.status === "denied" ? "⛔ Ruxsat berilmadi. Egaga murojaat qiling." : "⏳ Bu qurilma avval tizimdan chiqarilgan. Egaga ruxsat so'rovi yuborildi. Ruxsat berilishini kuting..."}
+              <button type="button" className="ml-forgot" style={{ animation: "none", marginTop: 8 }} onClick={() => { setWaiting(null); pendingLoginRef.current = null; }}>{waiting.status === "denied" ? "Yopish" : "Bekor qilish"}</button>
+            </div>
+          )}
           {blocked && <div className="ml-block">Bu qurilma bloklangan. Egaga murojaat qiling</div>}
           {lockLeft > 0 && !blocked && <div className="ml-block">Juda ko'p noto'g'ri urinish. {mm}:{ss} dan keyin qayta urinib ko'ring</div>}
 
@@ -393,7 +463,7 @@ function LoginPage({ onLogin }) {
             <div className="ml-inwrap">
               <span className="ml-prefix">+998</span>
               <input ref={phoneRef} className="ml-input" type="tel" inputMode="numeric" autoComplete="tel-national" placeholder="(90) 123-45-67"
-                value={formatted} onChange={handlePhoneChange} onPaste={handlePhonePaste} disabled={phase !== "idle" || blocked} />
+                value={formatted} onChange={handlePhoneChange} onPaste={handlePhonePaste} disabled={phase !== "idle" || blocked || !!waiting} />
             </div>
             {opWarn && <p className="ml-warn">⚠️ Operator kodi ({digits.slice(0, 2)}) odatiy ro'yxatda yo'q. Raqamni tekshirib ko'ring</p>}
           </div>
@@ -402,7 +472,7 @@ function LoginPage({ onLogin }) {
             <label className="ml-label">Parol</label>
             <div className="ml-inwrap">
               <input className="ml-input" type={showPass ? "text" : "password"} placeholder="Parolni kiriting" autoComplete="current-password"
-                value={pass} onChange={e => setPass(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} disabled={phase !== "idle" || blocked} />
+                value={pass} onChange={e => setPass(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} disabled={phase !== "idle" || blocked || !!waiting} />
               <button type="button" className="ml-eye" onClick={() => setShowPass(v => !v)} aria-label={showPass ? "Parolni yashirish" : "Parolni ko'rsatish"}>
                 {showPass ? (
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19M14.12 14.12a3 3 0 1 1-4.24-4.24" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
@@ -660,6 +730,7 @@ function ProfileModal({ user, onClose, onUserUpdate }) {
       if (all[key] && phoneLast9(all[key].phone) === newDigits) { setMsgPhone({ ok: false, text: "Bu raqam allaqachon sizniki" }); setBusy(false); return; }
       if (phoneTaken(newDigits, all, key)) { setMsgPhone({ ok: false, text: "Bu raqam boshqa foydalanuvchida bor" }); setBusy(false); return; }
       const phone = "+998" + newDigits;
+      markSelfChange(key, { phone });
       await update(ref(db, `users/${key}`), { phone });
       onUserUpdate({ ...user, _key: key, phone });
       setNewDigits(""); setCurPass("");
@@ -679,6 +750,7 @@ function ProfileModal({ user, onClose, onUserUpdate }) {
       const bad = await verifyCurrent();
       if (bad) { setMsgPass({ ok: false, text: bad }); setBusy(false); return; }
       if (np1 === curPass) { setMsgPass({ ok: false, text: "Yangi parol eskisidan farq qilsin" }); setBusy(false); return; }
+      markSelfChange(key, { password: np1 });
       await update(ref(db, `users/${key}`), { password: np1, passwordChangedAt: new Date().toISOString() });
       onUserUpdate({ ...user, _key: key, password: np1 });
       setNp1(""); setNp2(""); setCurPass("");
@@ -761,24 +833,51 @@ function getDeviceInfo() {
   try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
   return { browser: browser.trim(), os: os.trim(), model, screen: screenStr, lang: (navigator.language || ""), tz };
 }
-async function fetchIpGeo() {
+function geoUrls() {
+  const list = [];
   try {
-    const c = new AbortController();
-    const t = setTimeout(() => c.abort(), 5000);
-    const r = await fetch(GEO_URL, { signal: c.signal, cache: "no-store" });
-    clearTimeout(t);
-    if (!r.ok) return null;
-    return await r.json();
-  } catch { return null; }
+    const o = location.origin;
+    if (/^https?:/.test(o) && !/localhost|127\.0\.0\.1|192\.168\./.test(o)) list.push(o + "/api/geo");
+  } catch {}
+  list.push("https://msm-uz.vercel.app/api/geo", "https://msm-black.vercel.app/api/geo", GEO_URL);
+  return [...new Set(list)];
 }
+async function fetchIpGeo() {
+  for (const url of geoUrls()) {
+    try {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 5000);
+      const r = await fetch(url, { signal: c.signal, cache: "no-store" });
+      clearTimeout(t);
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j && (j.ip || j.city)) return j;
+    } catch {}
+  }
+  return null;
+}
+// Aniq joylashuv: bir necha soniya kuzatib, eng aniq o'lchovni oladi (telefonda GPS ~5-20 m)
 function getExactGeo() {
   return new Promise((resolve) => {
     try {
       if (!navigator.geolocation) return resolve(null);
-      navigator.geolocation.getCurrentPosition(
-        (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy || 0) }),
-        () => resolve(null),
-        { enableHighAccuracy: true, timeout: 9000, maximumAge: 0 }
+      let best = null, wid = null, done = false, tm = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        try { if (wid != null) navigator.geolocation.clearWatch(wid); } catch {}
+        if (tm) clearTimeout(tm);
+        resolve(best);
+      };
+      tm = setTimeout(finish, 12000);
+      wid = navigator.geolocation.watchPosition(
+        (p) => {
+          const acc = Math.round(p.coords.accuracy || 0);
+          if (!best || acc < best.acc) best = { lat: p.coords.latitude, lng: p.coords.longitude, acc };
+          if (acc && acc <= 25) finish();
+        },
+        () => finish(),
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
       );
     } catch { resolve(null); }
   });
@@ -1011,7 +1110,7 @@ function ResetRequestsPage({ user }) {
     setBusy("");
   };
   const giveTemp = async (r, c) => {
-    if (!window.confirm(`${c.name || "Foydalanuvchi"} uchun vaqtinchalik parol yaratilsinmi? Hozirgi parol almashtiriladi.`)) return;
+    if (!(await msmConfirm(`${c.name || "Foydalanuvchi"} uchun vaqtinchalik parol yaratilsinmi? Hozirgi parol almashtiriladi.`))) return;
     setBusy("t" + r._key + c.key);
     try {
       const pass = genTempPassword(8);
@@ -1031,7 +1130,7 @@ function ResetRequestsPage({ user }) {
   };
   const blockDevice = async (r) => {
     if (!r.deviceId) return;
-    if (!window.confirm("Bu qurilma bloklansinmi? U tizimga kira olmaydi.")) return;
+    if (!(await msmConfirm("Bu qurilma bloklansinmi? U tizimga kira olmaydi."))) return;
     try {
       await set(ref(db, `blockedDevices/${r.deviceId}`), { at: new Date().toISOString(), by, name: r.enteredName || "" });
       logActivity("block", by, `${r.deviceId}${r.enteredName ? " (" + r.enteredName + ")" : ""}`);
@@ -1043,17 +1142,24 @@ function ResetRequestsPage({ user }) {
   };
 
   const mapBox = (r) => {
-    let lat = null, lng = null, approx = false;
-    if (r.geo && typeof r.geo.lat === "number") { lat = r.geo.lat; lng = r.geo.lng; }
-    else if (typeof r.ipLat === "number" && typeof r.ipLng === "number") { lat = r.ipLat; lng = r.ipLng; approx = true; }
-    if (lat == null) return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textMuted }}>Joylashuv ma'lumoti yo'q</p>;
-    const d = approx ? 0.12 : 0.006;
+    const g = r.geo && typeof r.geo.lat === "number" ? r.geo : null;
+    const ipOk = typeof r.ipLat === "number" && typeof r.ipLng === "number";
+    if (!g && !ipOk) return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textMuted }}>Joylashuv ma'lumoti yo'q</p>;
+    const acc = g ? (g.acc || 0) : 0;
+    const lat = g ? g.lat : r.ipLat, lng = g ? g.lng : r.ipLng;
+    let label, color;
+    if (g && acc > 0 && acc <= 150) { label = `📍 Aniq joylashuv (±${acc} m)`; color = C.green; }
+    else if (g && acc <= 5000) { label = `📍 Taxminiy joylashuv (±${acc} m)`; color = C.orange; }
+    else if (g) { label = `📍 Juda taxminiy joylashuv (±${acc >= 1000 ? Math.round(acc / 1000) + " km" : acc + " m"}). Qurilmada GPS yo'q, joy Wi-Fi yoki IP orqali aniqlangan`; color = C.red; }
+    else { label = "📍 IP bo'yicha taxminiy joy (shahar darajasida)"; color = C.orange; }
+    const d = g ? Math.min(1.2, Math.max(0.003, (acc || 30) / 111000 * 1.5)) : 0.12;
     const src = `https://www.openstreetmap.org/export/embed.html?bbox=${lng - d * 1.6}%2C${lat - d}%2C${lng + d * 1.6}%2C${lat + d}&layer=mapnik&marker=${lat}%2C${lng}`;
     return (
       <div style={{ marginTop: 8 }}>
-        <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 800, color: approx ? C.orange : C.green }}>{approx ? "📍 IP bo'yicha taxminiy joy (taxminiy)" : `📍 Aniq joylashuv${r.geo && r.geo.acc ? ` (±${r.geo.acc} m)` : ""}`}</p>
+        <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 800, color }}>{label}</p>
         <iframe title={"map-" + r._key} src={src} loading="lazy" style={{ width: "100%", height: 190, border: `1px solid ${C.border}`, borderRadius: 10 }} />
-        <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noreferrer" style={{ display: "inline-block", marginTop: 6, fontSize: 12, fontWeight: 800, color: C.primary }}>Google Maps'da ochish ↗</a>
+        <p style={{ margin: "6px 0 0", fontSize: 11, color: C.textSub }}>Koordinata: {lat.toFixed(5)}, {lng.toFixed(5)}</p>
+        <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noreferrer" style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: C.primary }}>Google Maps'da ochish ↗</a>
       </div>
     );
   };
@@ -1237,6 +1343,7 @@ function FirstLoginFlow({ user, onUserUpdate, onLogout }) {
     if (np1 === cur.password) { setErr("Yangi parol vaqtinchalik paroldan farq qilsin"); return; }
     setBusy(true);
     try {
+      markSelfChange(cur._key, { password: np1 });
       await update(ref(db, `users/${cur._key}`), { password: np1, mustChange: false, passwordChangedAt: new Date().toISOString() });
       afterPassword({ ...cur, password: np1, mustChange: false });
     } catch { setErr("Saqlab bo'lmadi. Internetni tekshirib qayta urinib ko'ring"); }
@@ -1495,6 +1602,7 @@ body{transition:background-color .35s ease}
 .msm-app [style*="position: fixed"][style*="inset: 0"] > div,.msm-app [style*="position: fixed"][style*="rgba(0, 0, 0"] > div{animation:msm-pop .35s cubic-bezier(.2,1.1,.3,1) backwards}
 .msm-app [style*="position: absolute"][style*="box-shadow"]{animation:msm-drop .25s var(--msm-ease) backwards}
 .msm-app .msm-scrollbtn{animation:msm-pop .3s cubic-bezier(.2,1.2,.3,1) backwards}
+@media screen{.msm-dark .msm-od-t{color:#F1F5F9 !important}.msm-dark .msm-od-s{color:#94A3B8 !important}}
 @keyframes msm-page-in{from{opacity:0;transform:translateY(16px)}}
 @keyframes msm-rise{from{opacity:0;transform:translateY(22px) scale(.985)}}
 @keyframes msm-fade{from{opacity:0}}
@@ -1515,6 +1623,403 @@ function PageTransition({ pageKey, children }) {
     if (el) { try { el.scrollTo({ top: 0, behavior: "instant" }); } catch { el.scrollTop = 0; } }
   }, [pageKey]);
   return <div ref={hostRef} key={pageKey} className="msm-page">{children}</div>;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// ─── SESSIYALAR, QURILMALAR, XABARNOMALAR (yangi bloklar) ──────────────
+// ═══════════════════════════════════════════════════════════════════════
+
+// ─── ALERT O'RNIGA ILOVA ICHIDAGI XABAR (toast) VA TASDIQLASH OYNASI ───
+const MSM_BUS = { listeners: new Set() };
+function msmToast(msg, kind) {
+  const ev = { type: "toast", msg: String(msg == null ? "" : msg), kind: kind || "info", id: Date.now() + Math.random() };
+  MSM_BUS.listeners.forEach(l => l(ev));
+}
+function msmConfirm(message) {
+  return new Promise((resolve) => {
+    if (MSM_BUS.listeners.size === 0) { resolve(window.confirm(String(message))); return; }
+    const ev = { type: "confirm", msg: String(message), resolve };
+    MSM_BUS.listeners.forEach(l => l(ev));
+  });
+}
+// Brauzerning alert() oynasi hech qayerda chiqmasin: hammasi ilova ichidagi xabarga aylanadi
+if (typeof window !== "undefined" && !window.__msmAlertInstalled) {
+  window.__msmAlertInstalled = true;
+  window.alert = (m) => msmToast(m, "info");
+}
+function ToastHost() {
+  const [toasts, setToasts] = useState([]);
+  const [ask, setAsk] = useState(null);
+  useEffect(() => {
+    const h = (ev) => {
+      if (ev.type === "toast") {
+        setToasts(t => [...t.slice(-3), ev]);
+        setTimeout(() => setToasts(t => t.filter(x => x.id !== ev.id)), 4500);
+      } else if (ev.type === "confirm") {
+        setAsk(prev => { if (prev) { prev.resolve(false); } return ev; });
+      }
+    };
+    MSM_BUS.listeners.add(h);
+    return () => { MSM_BUS.listeners.delete(h); };
+  }, []);
+  const answer = (v) => { if (ask) ask.resolve(v); setAsk(null); };
+  const colors = { info: "#1E6FFF", error: "#EF4444", ok: "#22C55E" };
+  return (
+    <>
+      <style>{`@keyframes msm-toast-in{from{opacity:0;transform:translateY(20px) scale(.96)}to{opacity:1;transform:none}}@keyframes msm-ask-in{from{opacity:0;transform:translateY(16px) scale(.94)}to{opacity:1;transform:none}}`}</style>
+      <div style={{ position: "fixed", left: 0, right: 0, bottom: "calc(90px + env(safe-area-inset-bottom, 0px))", zIndex: 20000, display: "flex", flexDirection: "column", alignItems: "center", gap: 8, pointerEvents: "none", padding: "0 12px" }}>
+        {toasts.map(t => (
+          <div key={t.id} onClick={() => setToasts(x => x.filter(y => y.id !== t.id))}
+            style={{ pointerEvents: "auto", maxWidth: 420, width: "fit-content", background: "#0F172A", color: "#F1F5F9", borderLeft: `4px solid ${colors[t.kind] || colors.info}`, borderRadius: 12, padding: "11px 16px", fontSize: 14, fontWeight: 600, boxShadow: "0 10px 30px rgba(0,0,0,0.35)", animation: "msm-toast-in .3s cubic-bezier(.2,.9,.3,1) both", fontFamily: "'Segoe UI', system-ui, sans-serif" }}>
+            {t.msg}
+          </div>
+        ))}
+      </div>
+      {ask && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 20001, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: "100%", maxWidth: 360, boxShadow: "0 20px 60px rgba(0,0,0,0.4)", animation: "msm-ask-in .28s cubic-bezier(.2,1.1,.3,1) both", fontFamily: "'Segoe UI', system-ui, sans-serif" }}>
+            <p style={{ margin: "0 0 16px", fontSize: 15, fontWeight: 700, color: "#1C1917", lineHeight: 1.5 }}>{ask.msg}</p>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" onClick={() => answer(false)} style={{ flex: 1, padding: "11px 0", borderRadius: 10, border: "1.5px solid #E7E5E4", background: "#fff", color: "#1C1917", fontWeight: 700, fontSize: 14, cursor: "pointer", fontFamily: "inherit" }}>Bekor qilish</button>
+              <button type="button" onClick={() => answer(true)} style={{ flex: 1, padding: "11px 0", borderRadius: 10, border: "none", background: "#1E6FFF", color: "#fff", fontWeight: 800, fontSize: 14, cursor: "pointer", fontFamily: "inherit" }}>Ha</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ─── SESSIYALAR (qurilmalar) ───────────────────────────────────────────
+const LOGOUT_NOTICE_KEY = "msmuz_logout_notice";
+function setLogoutNotice(t) { try { localStorage.setItem(LOGOUT_NOTICE_KEY, t); } catch {} }
+function popLogoutNotice() { try { const t = localStorage.getItem(LOGOUT_NOTICE_KEY) || ""; localStorage.removeItem(LOGOUT_NOTICE_KEY); return t; } catch { return ""; } }
+// O'z o'zgartirishimiz (profil, birinchi kirish) bizni chiqarib yubormasligi uchun
+function markSelfChange(key, patch) {
+  try {
+    window.__msmPending = { key, ...patch };
+    setTimeout(() => { if (window.__msmPending && window.__msmPending.key === key) window.__msmPending = null; }, 8000);
+  } catch {}
+}
+function deviceLabel(d) {
+  const x = d || {};
+  const a = [x.model, x.os].filter(Boolean).join(" · ");
+  return [a || "Noma'lum qurilma", x.browser || ""].filter(Boolean).join(" · ");
+}
+function deviceIcon(d) { return /Android|iOS/.test((d && d.os) || "") ? "📱" : "💻"; }
+function timeAgo(iso) {
+  if (!iso) return "—";
+  const t = new Date(iso).getTime();
+  if (isNaN(t)) return "—";
+  const m = Math.floor((Date.now() - t) / 60000);
+  if (m < 1) return "hozir";
+  if (m < 60) return m + " daqiqa oldin";
+  if (m < 60 * 24) return Math.floor(m / 60) + " soat oldin";
+  return fmtDateTime(iso);
+}
+function isOnline(iso) { const t = iso ? new Date(iso).getTime() : 0; return !!t && Date.now() - t < 150000; }
+async function registerSession(u) {
+  const did = getDeviceId();
+  if (!u || !u._key || !did) return;
+  const now = new Date().toISOString();
+  const info = getDeviceInfo();
+  try {
+    await update(ref(db, `sessions/${u._key}/${did}`), { deviceId: did, userName: u.name || "", role: u.role || "", device: info, loginAt: now, lastSeen: now, revoked: false });
+    const lr = await push(ref(db, `loginLog/${u._key}`), { at: now, deviceId: did, device: info, userName: u.name || "" });
+    fetchIpGeo().then(g => {
+      if (!g) return;
+      const patch = { ip: g.ip || "", city: g.city || "", country: g.country || "" };
+      update(ref(db, `sessions/${u._key}/${did}`), patch).catch(() => {});
+      if (lr && lr.key) update(ref(db, `loginLog/${u._key}/${lr.key}`), patch).catch(() => {});
+    }).catch(() => {});
+  } catch {}
+}
+// Kirgan foydalanuvchi uchun: o'chirilsa, paroli/telefoni o'zgarsa yoki qurilmasi chiqarilsa — darhol login sahifasiga
+function useSessionGuard(user, setUser) {
+  const key = user && user._key;
+  const pw = user && user.password;
+  const ph = user && user.phone;
+  useEffect(() => {
+    if (!key) return;
+    const did = getDeviceId();
+    const logout = (msg) => { setLogoutNotice(msg); try { localStorage.removeItem("msmuz_user"); } catch {} setUser(null); };
+    const offUser = onValue(ref(db, `users/${key}`), (snap) => {
+      const v = snap.val();
+      if (v === null || v === undefined) { logout("Hisobingiz o'chirilgan. Egaga murojaat qiling."); return; }
+      const pend = window.__msmPending;
+      const own = (f, val) => !!(pend && pend.key === key && pend[f] === val);
+      if (typeof v.password === "string" && typeof pw === "string" && v.password !== pw && !own("password", v.password)) {
+        logout("Hisob paroli yangilandi. Iltimos, kirish uchun telefon raqam va yangi parolni kiriting.");
+      } else if (v.phone && ph && phoneLast9(v.phone) !== phoneLast9(ph) && !own("phone", v.phone)) {
+        logout("Hisob telefon raqami yangilandi. Iltimos, yangi telefon raqam va parol bilan kiring.");
+      }
+    }, () => {});
+    let offSess = () => {};
+    let registered = false;
+    if (did) {
+      offSess = onValue(ref(db, `sessions/${key}/${did}`), (snap) => {
+        const v = snap.val();
+        if (v && v.revoked) { logout("Siz tizimdan chiqarildingiz. Qayta kirish uchun ega ruxsati kerak."); return; }
+        if (!v && !registered) { registered = true; registerSession(user); }
+      }, () => {});
+    }
+    if (user && user.migratedFrom) { try { set(ref(db, `staticMigrated/${user.migratedFrom}`), true).catch(() => {}); } catch {} }
+    const hb = setInterval(() => {
+      if (did) { try { update(ref(db, `sessions/${key}/${did}`), { lastSeen: new Date().toISOString() }).catch(() => {}); } catch {} }
+    }, 60000);
+    return () => { offUser(); offSess(); clearInterval(hb); };
+  }, [key, pw, ph]);
+}
+
+// ─── QURILMALAR BO'LIMI (ega va admin) ─────────────────────────────────
+function DevicesPage({ user }) {
+  const role = user && user.role;
+  const allowed = isEga(role) || role === "admin";
+  const [users, setUsers] = useState([]);
+  const [sessions, setSessions] = useState({});
+  const [requests, setRequests] = useState([]);
+  const [logs, setLogs] = useState([]);
+  const [sel, setSel] = useState("");
+  const [, setTick] = useState(0);
+  const myDid = getDeviceId();
+
+  useEffect(() => {
+    if (!allowed) return;
+    const o1 = onValue(ref(db, "users"), s => { const d = s.val() || {}; setUsers(Object.entries(d).map(([k, v]) => ({ ...v, _key: k }))); });
+    const o2 = onValue(ref(db, "sessions"), s => setSessions(s.val() || {}));
+    const o3 = onValue(ref(db, "accessRequests"), s => {
+      const d = s.val() || {};
+      setRequests(Object.entries(d).map(([k, v]) => ({ ...v, _key: k })).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || "")));
+    });
+    const t = setInterval(() => setTick(n => n + 1), 30000);
+    return () => { o1(); o2(); o3(); clearInterval(t); };
+  }, [allowed]);
+  useEffect(() => {
+    if (!allowed || !sel) { setLogs([]); return; }
+    const off = onValue(ref(db, `loginLog/${sel}`), s => {
+      const d = s.val() || {};
+      setLogs(Object.entries(d).map(([k, v]) => ({ ...v, _key: k })).sort((a, b) => (b.at || "").localeCompare(a.at || "")).slice(0, 15));
+    });
+    return () => off();
+  }, [allowed, sel]);
+
+  if (!allowed) return <Card><p style={{ margin: 0, textAlign: "center", fontWeight: 800, color: C.red }}>Faqat ega va admin uchun</p></Card>;
+
+  const by = user.name || "ega";
+  const manageable = (r) => isEga(role) || !["owner", "super_admin", "admin"].includes(r);
+  const visibleUsers = users.filter(u => manageable(u.role));
+  const sessOf = (uk) => Object.entries(sessions[uk] || {}).map(([d, v]) => ({ ...v, deviceId: d })).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
+  const selUser = users.find(u => u._key === sel);
+  const selSessions = sel ? sessOf(sel) : [];
+  const pending = requests.filter(r => r.status === "pending" && manageable(r.role));
+  const recent = requests.filter(r => r.status !== "pending" && manageable(r.role)).slice(0, 5);
+
+  const revoke = async (uk, d, name) => {
+    if (!(await msmConfirm(`${name || "Foydalanuvchi"} shu qurilmadan chiqarilsinmi? U darhol login sahifasiga qaytadi.`))) return;
+    try {
+      await update(ref(db, `sessions/${uk}/${d.deviceId}`), { revoked: true, revokedAt: new Date().toISOString(), revokedBy: by });
+      logActivity("revoke_device", by, `${name || uk} · ${deviceLabel(d.device)}`);
+      msmToast("Qurilma chiqarildi", "ok");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+  const revokeAll = async (uk, name) => {
+    const list = sessOf(uk).filter(s => !s.revoked);
+    if (!list.length) { msmToast("Faol qurilma yo'q", "info"); return; }
+    if (!(await msmConfirm(`${name || "Foydalanuvchi"} hamma qurilmalardan chiqarilsinmi?`))) return;
+    try {
+      const at = new Date().toISOString();
+      await Promise.all(list.map(s => update(ref(db, `sessions/${uk}/${s.deviceId}`), { revoked: true, revokedAt: at, revokedBy: by })));
+      logActivity("revoke_all_devices", by, name || uk);
+      msmToast("Hamma qurilmalardan chiqarildi", "ok");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+  const allow = async (uk, d) => {
+    try { await update(ref(db, `sessions/${uk}/${d.deviceId}`), { revoked: false, revokedAt: null, revokedBy: null }); logActivity("allow_device", by, `${uk} · ${deviceLabel(d.device)}`); msmToast("Qurilmaga ruxsat berildi", "ok"); }
+    catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+  const decide = async (r, ok) => {
+    try {
+      await update(ref(db, `accessRequests/${r._key}`), { status: ok ? "approved" : "denied", resolvedBy: by, resolvedAt: new Date().toISOString() });
+      if (ok && r.userKey && r.deviceId) await update(ref(db, `sessions/${r.userKey}/${r.deviceId}`), { revoked: false, revokedAt: null, revokedBy: null });
+      logActivity(ok ? "access_allow" : "access_deny", by, `${r.userName || r.userKey} · ${deviceLabel(r.device)}`);
+      msmToast(ok ? "Ruxsat berildi" : "Ruxsat berilmadi", ok ? "ok" : "info");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+
+  return (
+    <div>
+      <h1 style={{ margin: "0 0 14px", fontSize: 22, fontWeight: 900, color: C.text }}>📱 Qurilmalar</h1>
+
+      {pending.length > 0 && (
+        <div style={{ background: C.orangeBg, border: `1.5px solid ${C.orange}66`, borderRadius: 14, padding: 14, marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 900, color: C.orange }}>🔔 Ruxsat so'rovlari ({pending.length})</h3>
+          {pending.map(r => (
+            <div key={r._key} style={{ background: "#fff", borderRadius: 10, padding: 12, marginBottom: 8 }}>
+              <p style={{ margin: 0, fontWeight: 800, fontSize: 14, color: "#1C1917" }}>{r.userName || "Foydalanuvchi"} <span style={{ color: "#78716C", fontWeight: 600, fontSize: 11 }}>· {ROLE_LABELS[r.role] || getJobInfo(r.role).label}</span></p>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "#78716C" }}>{deviceIcon(r.device)} {deviceLabel(r.device)}</p>
+              <p style={{ margin: "2px 0 8px", fontSize: 12, color: "#78716C" }}>🕒 {fmtDateTime(r.createdAt)}{r.city ? ` · ${r.city}` : ""}{r.ip ? ` · ${r.ip}` : ""}</p>
+              <p style={{ margin: "0 0 8px", fontSize: 12, color: "#B45309", fontWeight: 700 }}>Bu qurilma avval chiqarilgan edi va endi qayta kirmoqchi.</p>
+              <div style={{ display: "flex", gap: 8 }}>
+                <Btn small color={C.green} onClick={() => decide(r, true)}>✅ Ruxsat</Btn>
+                <Btn small color={C.red} ghost onClick={() => decide(r, false)}>⛔ Ruxsat emas</Btn>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 800, color: C.text }}>Foydalanuvchini tanlang</h3>
+        {visibleUsers.length === 0 && <p style={{ margin: 0, color: C.textMuted, fontSize: 13 }}>Foydalanuvchilar yo'q</p>}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(190px, 1fr))", gap: 8 }}>
+          {visibleUsers.map(u => {
+            const ss = sessOf(u._key);
+            const online = ss.some(s => !s.revoked && isOnline(s.lastSeen));
+            const active = ss.filter(s => !s.revoked).length;
+            return (
+              <div key={u._key} onClick={() => setSel(u._key)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", borderRadius: 12, border: `2px solid ${sel === u._key ? C.primary : C.border}`, background: sel === u._key ? "#EFF6FF" : "#fff", cursor: "pointer" }}>
+                <div style={{ position: "relative" }}>
+                  <Av name={u.name} size={36} color={ROLE_COLORS[u.role] || C.primary} />
+                  {online && <span title="Onlayn" style={{ position: "absolute", right: -1, bottom: -1, width: 11, height: 11, borderRadius: "50%", background: C.green, border: "2px solid #fff" }} />}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <p style={{ margin: 0, fontWeight: 800, fontSize: 13, color: "#1C1917", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{u.name}</p>
+                  <p style={{ margin: "1px 0 0", fontSize: 11, color: "#78716C" }}>{ROLE_LABELS[u.role] || getJobInfo(u.role).label} · {active} qurilma</p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      {selUser && (
+        <Card style={{ marginBottom: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 900, color: C.text }}>{selUser.name}</h3>
+              <p style={{ margin: "2px 0 0", fontSize: 12, color: C.textSub }}>{ROLE_LABELS[selUser.role] || getJobInfo(selUser.role).label} · Oxirgi kirish: {fmtDateTime(selUser.lastLogin)}</p>
+            </div>
+            <Btn small color={C.red} ghost onClick={() => revokeAll(selUser._key, selUser.name)}>Hammasidan chiqarish</Btn>
+          </div>
+          {selSessions.length === 0 && <p style={{ margin: 0, fontSize: 13, color: C.textMuted }}>Hali qurilma qayd etilmagan. Foydalanuvchi yangi versiyada kirgach, shu yerda ko'rinadi.</p>}
+          {selSessions.map(s => {
+            const online = !s.revoked && isOnline(s.lastSeen);
+            const mine = s.deviceId === myDid && selUser._key === user._key;
+            return (
+              <div key={s.deviceId} style={{ border: `1px solid ${C.border}`, borderRadius: 12, padding: 12, marginBottom: 8, background: s.revoked ? "#FEF2F2" : "#fff" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <p style={{ margin: 0, fontWeight: 800, fontSize: 14, color: "#1C1917" }}>{deviceIcon(s.device)} {deviceLabel(s.device)}</p>
+                    <p style={{ margin: "4px 0 0", fontSize: 12, color: "#78716C" }}>🔑 Kirgan: {fmtDateTime(s.loginAt)}</p>
+                    <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716C" }}>⏱ Oxirgi faollik: {timeAgo(s.lastSeen)}</p>
+                    <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716C" }}>🛰 {[s.city, s.country].filter(Boolean).join(", ") || "joy noma'lum"}{s.ip ? ` · ${s.ip}` : ""}</p>
+                    <p style={{ margin: "2px 0 0", fontSize: 11, color: "#A8A29E", wordBreak: "break-all" }}>🆔 {s.deviceId}</p>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {online && <span style={{ background: C.greenBg, color: "#15803D", padding: "2px 10px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>● Onlayn</span>}
+                      {s.revoked && <span style={{ background: C.redBg, color: "#B91C1C", padding: "2px 10px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>Chiqarilgan</span>}
+                      {mine && <span style={{ background: C.blueBg, color: "#1D4ED8", padding: "2px 10px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>Shu qurilma</span>}
+                    </div>
+                    {!s.revoked
+                      ? <Btn small color={C.red} ghost onClick={() => revoke(selUser._key, s, selUser.name)}>🚪 Chiqarish</Btn>
+                      : <Btn small color={C.green} ghost onClick={() => allow(selUser._key, s)}>Ruxsat berish</Btn>}
+                  </div>
+                </div>
+                {s.revoked && s.revokedBy && <p style={{ margin: "8px 0 0", fontSize: 11, color: "#B91C1C" }}>Chiqargan: {s.revokedBy} · {fmtDateTime(s.revokedAt)}</p>}
+              </div>
+            );
+          })}
+        </Card>
+      )}
+
+      {selUser && logs.length > 0 && (
+        <Card style={{ marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 800, color: C.text }}>🕘 Kirish tarixi (oxirgi {logs.length} ta)</h3>
+          {logs.map(l => (
+            <div key={l._key} style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "7px 0", borderBottom: `1px solid ${C.border}`, fontSize: 12 }}>
+              <span style={{ color: "#1C1917", fontWeight: 700 }}>{deviceIcon(l.device)} {deviceLabel(l.device)}</span>
+              <span style={{ color: "#78716C" }}>{fmtDateTime(l.at)}{l.city ? ` · ${l.city}` : ""}</span>
+            </div>
+          ))}
+        </Card>
+      )}
+
+      {recent.length > 0 && (
+        <Card>
+          <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 800, color: C.text }}>So'nggi ruxsat qarorlari</h3>
+          {recent.map(r => (
+            <div key={r._key} style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", padding: "6px 0", borderBottom: `1px solid ${C.border}`, fontSize: 12 }}>
+              <span style={{ color: "#1C1917", fontWeight: 700 }}>{r.userName} · {deviceLabel(r.device)}</span>
+              <span style={{ color: r.status === "approved" ? "#15803D" : "#B91C1C", fontWeight: 800 }}>{r.status === "approved" ? "Ruxsat berilgan" : "Ruxsat berilmagan"} · {r.resolvedBy || ""}</span>
+            </div>
+          ))}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// Ruxsat so'rovi kelganda ega/adminga ko'rinadigan eslatma
+function AccessRequestBanner({ user, onOpen }) {
+  const role = user && user.role;
+  const ok = isEga(role) || role === "admin";
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!ok) return;
+    const off = onValue(ref(db, "accessRequests"), s => {
+      const d = s.val() || {};
+      setN(Object.values(d).filter(r => r && r.status === "pending" && (isEga(role) || !["owner", "super_admin", "admin"].includes(r.role))).length);
+    }, () => {});
+    return () => off();
+  }, [ok, role]);
+  if (!ok || n === 0) return null;
+  return (
+    <div onClick={onOpen} style={{ position: "fixed", top: 64, left: 0, right: 0, margin: "0 auto", width: "fit-content", maxWidth: "92vw", zIndex: 95, background: "#F97316", color: "#fff", padding: "8px 16px", borderRadius: 24, fontSize: 13, fontWeight: 800, cursor: "pointer", boxShadow: "0 8px 24px rgba(249,115,22,0.45)" }}>
+      📱 {n} ta qurilma ruxsat so'ramoqda. Ko'rish
+    </div>
+  );
+}
+
+// ─── TUNGI REJIM: qorong'i fonda ko'rinmay qolgan matnlarni yoritish ───
+function DarkTextFix({ active }) {
+  useEffect(() => {
+    const root = document.querySelector(".msm-app");
+    if (!root) return;
+    const SEL_T = '[style*="color: rgb(28, 25, 23)"]';
+    const SEL_S = '[style*="color: rgb(120, 113, 108)"],[style*="color: rgb(168, 162, 158)"]';
+    const clear = () => root.querySelectorAll(".msm-od-t,.msm-od-s").forEach(e => e.classList.remove("msm-od-t", "msm-od-s"));
+    if (!active) { clear(); return; }
+    const lum = (c) => {
+      const m = c.match(/rgba?\(([^)]+)\)/);
+      if (!m) return null;
+      const p = m[1].split(",").map(x => parseFloat(x));
+      if (p.length > 3 && p[3] === 0) return null;
+      return (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) / 255;
+    };
+    const onDark = (el) => {
+      let n = el.parentElement;
+      while (n && n !== document.body) {
+        const cs = getComputedStyle(n);
+        const l = lum(cs.backgroundColor);
+        if (l !== null) return l < 0.5;
+        if (cs.backgroundImage && cs.backgroundImage !== "none") return true;
+        n = n.parentElement;
+      }
+      return false;
+    };
+    const run = () => {
+      root.querySelectorAll(SEL_T).forEach(e => { const d = onDark(e); e.classList.toggle("msm-od-t", d); });
+      root.querySelectorAll(SEL_S).forEach(e => { const d = onDark(e); e.classList.toggle("msm-od-s", d); });
+    };
+    let timer = 0;
+    const schedule = () => { if (timer) return; timer = setTimeout(() => { timer = 0; run(); }, 60); };
+    run();
+    const mo = new MutationObserver(schedule);
+    mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["style"] });
+    return () => { mo.disconnect(); if (timer) clearTimeout(timer); };
+  }, [active]);
+  return null;
 }
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────
@@ -1588,7 +2093,7 @@ function MobileTopbar({ user, notifications, setNotifications, ownerMsgs, onProf
       </div>
       {showMsgs && (
         <div onClick={()=>setShowMsgs(false)} style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", zIndex:9999, display:"flex", alignItems:"flex-end" }}>
-          <div onClick={e=>e.stopPropagation()} style={{ background:"#fff", borderRadius:"16px 16px 0 0", padding:20, width:"100%", maxHeight:"70vh", overflowY:"auto" }}>
+          <div style={{ background:"#fff", borderRadius:"16px 16px 0 0", padding:20, width:"100%", maxHeight:"70vh", overflowY:"auto" }}>
             <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16 }}>
               <h3 style={{ color:"#7C3AED", fontWeight:900, fontSize:16, margin:0 }}>📨 Egasidan xabarlar</h3>
               <button onClick={()=>setShowMsgs(false)} style={{ background:"transparent", border:"none", fontSize:20, cursor:"pointer" }}>✕</button>
@@ -1651,7 +2156,7 @@ function WorkersAdminPage({ orders, debts }) {
     setName(""); setPhone("+998"); setPassword(""); setJobRole("sales_agent"); setShowForm(false);
   };
 
-  const del = (key) => { if (!confirm("O'chirilsinmi?")) return; set(ref(db, `users/${key}`), null); };
+  const del = async (key) => { if (!(await msmConfirm("O'chirilsinmi?"))) return; set(ref(db, `users/${key}`), null); };
   const [worktimeModal, setWorktimeModal] = useState(null);
   const [worktimeData, setWorktimeData] = useState({});
   const [visitsModal, setVisitsModal] = useState(null);
@@ -3526,7 +4031,7 @@ function CRMPage({ orders, allProducts }) {
       setShopProdModal(false);
     };
 
-    const delShopProd = (pk) => { if(!confirm("O'chirilsinmi?")) return; set(ref(db, `clients/${c._key}/products/${pk}`), null); };
+    const delShopProd = async (pk) => { if(!(await msmConfirm("O'chirilsinmi?"))) return; set(ref(db, `clients/${c._key}/products/${pk}`), null); };
     const updShopStock = (pk, delta) => {
       const p = shopProds.find(x=>x._key===pk); if(!p) return;
       update(ref(db, `clients/${c._key}/products/${pk}`), { stock: Math.max(0,(p.stock||0)+delta) });
@@ -4444,7 +4949,7 @@ function XarajatPage({ user, isAdmin }) {
     setNom(""); setSumma(""); setIzoh(""); setShowForm(false);
   };
 
-  const del = (key) => { if(!confirm("O'chirilsinmi?")) return; set(ref(db, `xarajatlar/${key}`), null); };
+  const del = async (key) => { if(!(await msmConfirm("O'chirilsinmi?"))) return; set(ref(db, `xarajatlar/${key}`), null); };
 
   const myXarajatlar = isAdmin ? xarajatlar : xarajatlar.filter(x => x.agentId === (user._key || user.id) || x.agent === user.name);
   const totalToday = myXarajatlar.filter(x => x.date === new Date().toISOString().split("T")[0]).reduce((s,x) => s+(x.summa||0), 0);
@@ -4564,7 +5069,7 @@ function SkladPage({ clients, products, orders }) {
   };
 
   const delSkladProd = async (key) => {
-    if(!confirm("O'chirilsinmi? Bu hamkorlardan ham o'chadi!")) return;
+    if(!(await msmConfirm("O'chirilsinmi? Bu hamkorlardan ham o'chadi!"))) return;
     const prod = skladProds.find(p => p._key === key);
     set(ref(db, `sklad/${key}`), null);
     // Hamkorlardan ham o'chirish
@@ -5365,7 +5870,7 @@ function OwnerMessages() {
     await push(ref(db,"owner_messages"), { text:msg, img:imgBase64||null, to, time:Date.now(), date:new Date().toISOString().split("T")[0], from:"Rahbariyat" });
     setMsg(""); setImgBase64(null); setImgPreview(null); setSent(true); setTimeout(()=>setSent(false),2000);
   };
-  const delMsg = async (key) => { if(!confirm("O'chirilsinmi?")) return; await set(ref(db,`owner_messages/${key}`),null); };
+  const delMsg = async (key) => { if(!(await msmConfirm("O'chirilsinmi?"))) return; await set(ref(db,`owner_messages/${key}`),null); };
   return (
     <div>
       <h1 style={{fontSize:22,fontWeight:900,color:"#7C3AED",margin:"0 0 16px"}}>📨 Xabar yuborish</h1>
@@ -5420,7 +5925,7 @@ function OwnerUsers() {
     await push(ref(db,"users"), {name,phone,password:pass,role,createdAt:new Date().toISOString().split("T")[0]});
     setName(""); setPhone("+998"); setPass(""); setShowForm(false);
   };
-  const delUser = async (key) => { if(!confirm("O'chirilsinmi?")) return; await set(ref(db,`users/${key}`),null); };
+  const delUser = async (key) => { if(!(await msmConfirm("O'chirilsinmi?"))) return; await set(ref(db,`users/${key}`),null); };
   const changeRole = async (key,newRole) => { await update(ref(db,`users/${key}`),{role:newRole}); };
   return (
     <div>
@@ -5460,6 +5965,7 @@ function getMenu(role) {
     { id: "owner_messages", label: "Xabarlar", icon: "📨" },
     { id: "owner_users", label: "Foydalanuvchilar", icon: "👥" },
     { id: "requests", label: "So'rovlar", icon: "🔑" },
+    { id: "devices", label: "Qurilmalar", icon: "📱" },
     { id: "reports", label: "Hisobot", icon: "📊" },
     { id: "dashboard", label: "Bosh sahifa", icon: "🏠" },
   ];
@@ -5474,6 +5980,7 @@ function getMenu(role) {
     { id: "xarajat", label: "Xarajatlar", icon: "🧾" },
     { id: "reports", label: "Hisobot", icon: "📊" },
     { id: "workers_admin", label: "Ishchilar", icon: "👷" },
+    { id: "devices", label: "Qurilmalar", icon: "📱" },
     { id: "calendar", label: "Kalendar", icon: "📅" },
     { id: "settings", label: "Sozlamalar", icon: "⚙️" },
   ];
@@ -5528,6 +6035,13 @@ export default function App() {
   const [ownerMsgs, setOwnerMsgs] = useState([]);
   const [showDesktopMsgs, setShowDesktopMsgs] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  // Bildirishnoma paneli: foydalanuvchi istalgan joyni bossa yopiladi
+  useEffect(() => {
+    if (!showDesktopMsgs) return;
+    const h = (e) => { if (e.target && e.target.closest && e.target.closest("[data-msm-bell]")) return; setShowDesktopMsgs(false); };
+    document.addEventListener("click", h, true);
+    return () => document.removeEventListener("click", h, true);
+  }, [showDesktopMsgs]);
   // Tuzatish: "Buyurtma" sahifasi skladProds ni kutadi, lekin App'da e'lon qilinmagan edi (oq ekran). Sklad ma'lumoti shu yerda o'qiladi.
   const [skladProds, setSkladProds] = useState([]);
   useEffect(() => {
@@ -5713,11 +6227,13 @@ export default function App() {
   const handleMarkInvoicePrinted = (key) => update(ref(db, `orders/${key}`), { invoicePrinted: true });
 
   const handleProfileUpdate = (u) => { try { localStorage.setItem("msmuz_user", JSON.stringify(u)); } catch {} setUser(u); };
+  // Hisob o'chirilsa, paroli/telefoni o'zgarsa yoki qurilma chiqarilsa — darhol login sahifasiga
+  useSessionGuard(user, setUser);
 
-  if (!user) return <LoginPage onLogin={handleLogin} />;
+  if (!user) return <><ToastHost /><LoginPage onLogin={handleLogin} /></>;
 
   // Yangi foydalanuvchi yoki vaqtinchalik parol bilan kirgan foydalanuvchi uchun birinchi kirish oqimi
-  if (user.welcomed === false || user.mustChange === true) return <FirstLoginFlow user={user} onUserUpdate={handleProfileUpdate} onLogout={() => { try { localStorage.removeItem("msmuz_user"); } catch {} setUser(null); }} />;
+  if (user.welcomed === false || user.mustChange === true) return <><ToastHost /><FirstLoginFlow user={user} onUserUpdate={handleProfileUpdate} onLogout={() => { try { localStorage.removeItem("msmuz_user"); } catch {} setUser(null); }} /></>;
 
   const menuItems = getMenu(user.role);
 
@@ -5741,6 +6257,7 @@ export default function App() {
       case "settings": return <SettingsPage />;
       case "reports": return <ReportsPage orders={orders} clients={clients} products={products} user={user} clientsLoaded={clientsLoaded} />;
       case "requests": return <ResetRequestsPage user={user} />;
+      case "devices": return <DevicesPage user={user} />;
       case "create_order": return <CreateOrderPage user={user} products={products} setActive={setActive} clients={clients} skladProds={skladProds} />;
       default: return user.role === "sales_agent" ? <WorkerStats user={user} orders={orders} onDeliver={handleDeliverOrder} /> : <AdminDashboard orders={orders} clients={clients} />;
     }
@@ -5749,8 +6266,9 @@ export default function App() {
   const profileModal = showProfile ? <ProfileModal user={user} onClose={() => setShowProfile(false)} onUserUpdate={handleProfileUpdate} /> : null;
 
   if (isMobile) return (
-    <div className="msm-app msm-mobile" style={{ display: "flex", flexDirection: "column", height: "100vh", fontFamily: "'Segoe UI', system-ui, sans-serif", background: dark ? "#0F172A" : C.bg, overflow: "hidden" }}>
+    <div className={"msm-app msm-mobile" + (dark ? " msm-dark" : "")} style={{ display: "flex", flexDirection: "column", height: "100vh", fontFamily: "'Segoe UI', system-ui, sans-serif", background: dark ? "#0F172A" : C.bg, overflow: "hidden" }}>
       <MotionStyles />
+      <ToastHost />
       <MobileTopbar user={user} notifications={notifications} setNotifications={setNotifications} ownerMsgs={ownerMsgs} onProfile={() => setShowProfile(true)} />
       <div style={{ flex: 1, overflowY: "auto", padding: "16px 14px", paddingBottom: 80 }}><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
       <MobileNav menuItems={menuItems} active={active} setActive={setActive} onLogout={() => {
@@ -5764,13 +6282,16 @@ export default function App() {
               setUser(null);
             }} />
       {profileModal}
+      <AccessRequestBanner user={user} onOpen={() => setActive("devices")} />
+      <DarkTextFix active={dark} />
       <ScrollButtons mobile />
     </div>
   );
 
   return (
-    <div className="msm-app" style={{ display: "flex", height: "100vh", fontFamily: "'Segoe UI', system-ui, sans-serif", background: dark ? "#0F172A" : C.bg, overflow: "hidden" }}>
+    <div className={"msm-app" + (dark ? " msm-dark" : "")} style={{ display: "flex", height: "100vh", fontFamily: "'Segoe UI', system-ui, sans-serif", background: dark ? "#0F172A" : C.bg, overflow: "hidden" }}>
       <MotionStyles />
+      <ToastHost />
       <Sidebar user={user} active={active} setActive={setActive} menuItems={menuItems} collapsed={collapsed} setCollapsed={setCollapsed} onLogout={() => {
               if (user && user.role !== 'super_admin' && user.role !== 'admin') {
                 push(ref(db, `worktime/${user._key || user.id}`), {
@@ -5793,7 +6314,7 @@ export default function App() {
             <div style={{ cursor: "pointer", fontSize: 20 }} onClick={() => setDark(d => !d)} title="Dark mode">
               {dark ? "☀️" : "🌙"}
             </div>
-            <div style={{ position: "relative", cursor: "pointer" }} onClick={() => { setShowDesktopMsgs(v=>!v); setNotifications(0); localStorage.setItem("lastSeenMsg", Date.now().toString()); }}>
+            <div data-msm-bell="1" style={{ position: "relative", cursor: "pointer" }} onClick={() => { setShowDesktopMsgs(v=>!v); setNotifications(0); localStorage.setItem("lastSeenMsg", Date.now().toString()); }}>
               <span style={{ fontSize: 20 }}>🔔</span>
               {notifications > 0 && <span style={{ position: "absolute", top: -4, right: -4, background: C.red, color: "#fff", width: 16, height: 16, borderRadius: "50%", fontSize: 10, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" }}>{notifications}</span>}
               {showDesktopMsgs && (
@@ -5817,6 +6338,8 @@ export default function App() {
         <div style={{ flex: 1, overflowY: "auto", padding: 20 }}><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
       </div>
       {profileModal}
+      <AccessRequestBanner user={user} onOpen={() => setActive("devices")} />
+      <DarkTextFix active={dark} />
       <ScrollButtons />
     </div>
   );
