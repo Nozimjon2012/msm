@@ -394,7 +394,7 @@ function LoginPage({ onLogin }) {
         if (did) {
           try {
             const sv = (await get(ref(db, `sessions/${u._key}/${did}`))).val();
-            if (sv && sv.revoked) { await startAccessRequest(u, pass); return; }
+            if (sv && sv.revoked && !sv.selfRevoked) { await startAccessRequest(u, pass); return; }
           } catch {}
         }
       }
@@ -1077,6 +1077,7 @@ function ResetRequestsPage({ user }) {
   const [tempBox, setTempBox] = useState(null); // { name, pass }
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState("");
+  const [addr, setAddr] = useState({});   // { so'rovKaliti: { loading, text, err } } — koordinatadan aniqlangan manzil
   const allowed = !!user && isEga(user.role);
 
   useEffect(() => {
@@ -1141,6 +1142,24 @@ function ResetRequestsPage({ user }) {
     try { await set(ref(db, `blockedDevices/${r.deviceId}`), null); logActivity("unblock", by, r.deviceId); } catch { alert("Xatolik, qayta urinib ko'ring"); }
   };
 
+  const lookupAddr = async (r, lat, lng) => {
+    setAddr(a => ({ ...a, [r._key]: { loading: true } }));
+    try {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), 9000);
+      const resp = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=18&accept-language=uz,ru,en&lat=${lat}&lon=${lng}`, { signal: c.signal });
+      clearTimeout(t);
+      if (!resp.ok) throw new Error("http");
+      const j = await resp.json();
+      const ad = j.address || {};
+      const street = [ad.road || ad.pedestrian || ad.footway, ad.house_number].filter(Boolean).join(" ");
+      const parts = [street, ad.neighbourhood || ad.suburb || ad.quarter, ad.city_district || ad.county, ad.city || ad.town || ad.village, ad.state, ad.country].filter(Boolean);
+      const text = parts.length ? parts.join(", ") : (j.display_name || "");
+      setAddr(a => ({ ...a, [r._key]: text ? { text } : { err: "Manzil topilmadi" } }));
+    } catch {
+      setAddr(a => ({ ...a, [r._key]: { err: "Manzilni aniqlab bo'lmadi. Internetni tekshiring" } }));
+    }
+  };
   const mapBox = (r) => {
     const g = r.geo && typeof r.geo.lat === "number" ? r.geo : null;
     const ipOk = typeof r.ipLat === "number" && typeof r.ipLng === "number";
@@ -1159,6 +1178,13 @@ function ResetRequestsPage({ user }) {
         <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 800, color }}>{label}</p>
         <iframe title={"map-" + r._key} src={src} loading="lazy" style={{ width: "100%", height: 190, border: `1px solid ${C.border}`, borderRadius: 10 }} />
         <p style={{ margin: "6px 0 0", fontSize: 11, color: C.textSub }}>Koordinata: {lat.toFixed(5)}, {lng.toFixed(5)}</p>
+        {addr[r._key] && addr[r._key].text && (
+          <p style={{ margin: "8px 0 0", padding: "8px 12px", borderRadius: 8, background: C.blueBg, color: "#1D4ED8", fontSize: 13, fontWeight: 700 }}>🏠 {addr[r._key].text}<span style={{ display: "block", marginTop: 2, fontSize: 11, fontWeight: 600, color: C.textSub }}>Manzil xarita ma'lumotidan olinadi, uy raqami bo'lmasligi mumkin.</span></p>
+        )}
+        {addr[r._key] && addr[r._key].err && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>{addr[r._key].err}</p>}
+        {!(addr[r._key] && addr[r._key].text) && (
+          <div style={{ marginTop: 6 }}><Btn small ghost onClick={() => lookupAddr(r, lat, lng)} disabled={!!(addr[r._key] && addr[r._key].loading)}>{addr[r._key] && addr[r._key].loading ? "Aniqlanmoqda..." : "🏠 Manzilni aniqlash"}</Btn></div>
+        )}
         <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noreferrer" style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: C.primary }}>Google Maps'da ochish ↗</a>
       </div>
     );
@@ -1718,13 +1744,19 @@ function timeAgo(iso) {
   return fmtDateTime(iso);
 }
 function isOnline(iso) { const t = iso ? new Date(iso).getTime() : 0; return !!t && Date.now() - t < 150000; }
+function markLoggedOut(u) {
+  try {
+    const did = getDeviceId();
+    if (u && u._key && did) update(ref(db, `sessions/${u._key}/${did}`), { loggedOut: true, lastSeen: new Date().toISOString() }).catch(() => {});
+  } catch {}
+}
 async function registerSession(u) {
   const did = getDeviceId();
   if (!u || !u._key || !did) return;
   const now = new Date().toISOString();
   const info = getDeviceInfo();
   try {
-    await update(ref(db, `sessions/${u._key}/${did}`), { deviceId: did, userName: u.name || "", role: u.role || "", device: info, loginAt: now, lastSeen: now, revoked: false });
+    await update(ref(db, `sessions/${u._key}/${did}`), { deviceId: did, userName: u.name || "", role: u.role || "", device: info, loginAt: now, lastSeen: now, revoked: false, selfRevoked: false, loggedOut: false });
     const lr = await push(ref(db, `loginLog/${u._key}`), { at: now, deviceId: did, device: info, userName: u.name || "" });
     fetchIpGeo().then(g => {
       if (!g) return;
@@ -1759,20 +1791,27 @@ function useSessionGuard(user, setUser) {
     if (did) {
       offSess = onValue(ref(db, `sessions/${key}/${did}`), (snap) => {
         const v = snap.val();
-        if (v && v.revoked) { logout("Siz tizimdan chiqarildingiz. Qayta kirish uchun ega ruxsati kerak."); return; }
+        if (v && v.revoked) {
+          logout(v.selfRevoked
+            ? "Siz chiqarib yuborildingiz. Hisobingizga boshqa qurilmadan chiqarish buyrug'i berildi. Qayta kirish uchun telefon raqam va parolni kiriting."
+            : "Siz chiqarib yuborildingiz. Qayta kirish uchun ega ruxsati kerak.");
+          return;
+        }
         if (!v && !registered) { registered = true; registerSession(user); }
       }, () => {});
     }
     if (user && user.migratedFrom) { try { set(ref(db, `staticMigrated/${user.migratedFrom}`), true).catch(() => {}); } catch {} }
-    const hb = setInterval(() => {
-      if (did) { try { update(ref(db, `sessions/${key}/${did}`), { lastSeen: new Date().toISOString() }).catch(() => {}); } catch {} }
-    }, 60000);
-    return () => { offUser(); offSess(); clearInterval(hb); };
+    const beat = () => { if (did) { try { update(ref(db, `sessions/${key}/${did}`), { lastSeen: new Date().toISOString(), loggedOut: false }).catch(() => {}); } catch {} } };
+    beat();
+    const hb = setInterval(beat, 60000);
+    const vis = () => { if (!document.hidden) beat(); };
+    document.addEventListener("visibilitychange", vis);
+    return () => { offUser(); offSess(); clearInterval(hb); document.removeEventListener("visibilitychange", vis); };
   }, [key, pw, ph]);
 }
 
 // ─── QURILMALAR BO'LIMI (ega va admin) ─────────────────────────────────
-function DevicesPage({ user }) {
+function ManageDevices({ user }) {
   const role = user && user.role;
   const allowed = isEga(role) || role === "admin";
   const [users, setUsers] = useState([]);
@@ -1817,7 +1856,7 @@ function DevicesPage({ user }) {
   const revoke = async (uk, d, name) => {
     if (!(await msmConfirm(`${name || "Foydalanuvchi"} shu qurilmadan chiqarilsinmi? U darhol login sahifasiga qaytadi.`))) return;
     try {
-      await update(ref(db, `sessions/${uk}/${d.deviceId}`), { revoked: true, revokedAt: new Date().toISOString(), revokedBy: by });
+      await update(ref(db, `sessions/${uk}/${d.deviceId}`), { revoked: true, selfRevoked: false, revokedAt: new Date().toISOString(), revokedBy: by });
       logActivity("revoke_device", by, `${name || uk} · ${deviceLabel(d.device)}`);
       msmToast("Qurilma chiqarildi", "ok");
     } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
@@ -1828,7 +1867,7 @@ function DevicesPage({ user }) {
     if (!(await msmConfirm(`${name || "Foydalanuvchi"} hamma qurilmalardan chiqarilsinmi?`))) return;
     try {
       const at = new Date().toISOString();
-      await Promise.all(list.map(s => update(ref(db, `sessions/${uk}/${s.deviceId}`), { revoked: true, revokedAt: at, revokedBy: by })));
+      await Promise.all(list.map(s => update(ref(db, `sessions/${uk}/${s.deviceId}`), { revoked: true, selfRevoked: false, revokedAt: at, revokedBy: by })));
       logActivity("revoke_all_devices", by, name || uk);
       msmToast("Hamma qurilmalardan chiqarildi", "ok");
     } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
@@ -1848,7 +1887,7 @@ function DevicesPage({ user }) {
 
   return (
     <div>
-      <h1 style={{ margin: "0 0 14px", fontSize: 22, fontWeight: 900, color: C.text }}>📱 Qurilmalar</h1>
+      <h2 style={{ margin: "0 0 14px", fontSize: 18, fontWeight: 900, color: C.text }}>👥 Foydalanuvchilar qurilmalari</h2>
 
       {pending.length > 0 && (
         <div style={{ background: C.orangeBg, border: `1.5px solid ${C.orange}66`, borderRadius: 14, padding: 14, marginBottom: 16 }}>
@@ -1956,6 +1995,113 @@ function DevicesPage({ user }) {
           ))}
         </Card>
       )}
+    </div>
+  );
+}
+
+// ─── MENING QURILMALARIM (hamma foydalanuvchi uchun) ───────────────────
+const DEVICE_TRUST_MS = 30 * 60 * 1000;   // yangi kirgan qurilma boshqalarni 30 daqiqadan keyin chiqara oladi
+function MyDevices({ user }) {
+  const key = user && user._key;
+  const myDid = getDeviceId();
+  const [sess, setSess] = useState(null);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!key) return;
+    const off = onValue(ref(db, `sessions/${key}`), s => setSess(s.val() || {}), () => setSess({}));
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => { off(); clearInterval(t); };
+  }, [key]);
+  if (!key) return <Card><p style={{ margin: 0, fontSize: 13, color: C.textSub }}>Qurilmalarni ko'rish uchun tizimdan chiqib, qayta kiring.</p></Card>;
+  const list = Object.entries(sess || {}).map(([d, v]) => ({ ...v, deviceId: d }));
+  const mine = list.find(s => s.deviceId === myDid);
+  const others = list.filter(s => s.deviceId !== myDid).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
+  const loginMs = mine && mine.loginAt ? new Date(mine.loginAt).getTime() : 0;
+  const unlockAt = loginMs ? loginMs + DEVICE_TRUST_MS : 0;
+  const canManage = !!unlockAt && now >= unlockAt;
+  const left = unlockAt ? Math.max(0, Math.ceil((unlockAt - now) / 1000)) : 0;
+  const mmss = String(Math.floor(left / 60)).padStart(2, "0") + ":" + String(left % 60).padStart(2, "0");
+  const activeOthers = others.filter(s => !s.revoked && !s.loggedOut);
+
+  const revokeOne = async (s) => {
+    if (!canManage) return;
+    if (!(await msmConfirm(`${deviceLabel(s.device)} qurilmasi chiqarilsinmi? U darhol tizimdan chiqadi.`))) return;
+    try {
+      await update(ref(db, `sessions/${key}/${s.deviceId}`), { revoked: true, selfRevoked: true, revokedAt: new Date().toISOString(), revokedBy: user.name || "" });
+      logActivity("self_revoke_device", user.name || "", deviceLabel(s.device));
+      msmToast("Qurilma chiqarildi", "ok");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+  const revokeAllOthers = async () => {
+    if (!canManage || activeOthers.length === 0) return;
+    if (!(await msmConfirm(`Boshqa ${activeOthers.length} ta qurilma chiqarilsinmi? Faqat shu qurilma qoladi.`))) return;
+    try {
+      const at = new Date().toISOString();
+      await Promise.all(activeOthers.map(s => update(ref(db, `sessions/${key}/${s.deviceId}`), { revoked: true, selfRevoked: true, revokedAt: at, revokedBy: user.name || "" })));
+      logActivity("self_revoke_all_devices", user.name || "", `${activeOthers.length} ta qurilma`);
+      msmToast("Boshqa hamma qurilmalar chiqarildi", "ok");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+  };
+  const badge = (s) => {
+    if (s.revoked) return { t: "Chiqarilgan", bg: C.redBg, c: "#B91C1C" };
+    if (s.loggedOut) return { t: "Chiqqan", bg: "#F5F5F4", c: "#78716C" };
+    if (isOnline(s.lastSeen)) return { t: "● Onlayn", bg: C.greenBg, c: "#15803D" };
+    return { t: "Offlayn", bg: "#F5F5F4", c: "#78716C" };
+  };
+  const row = (s, isMine) => {
+    const b = badge(s);
+    return (
+      <div key={s.deviceId} style={{ border: `1px solid ${C.border}`, borderRadius: 12, padding: 12, marginBottom: 8, background: s.revoked ? "#FEF2F2" : "#fff" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ minWidth: 0 }}>
+            <p style={{ margin: 0, fontWeight: 800, fontSize: 14, color: "#1C1917" }}>{deviceIcon(s.device)} {deviceLabel(s.device)}</p>
+            <p style={{ margin: "4px 0 0", fontSize: 12, color: "#78716C" }}>🔑 Kirgan: {fmtDateTime(s.loginAt)}</p>
+            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716C" }}>⏱ {isMine ? "Hozir shu qurilmadasiz" : `Oxirgi faollik: ${timeAgo(s.lastSeen)}`}</p>
+            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#78716C" }}>🛰 {[s.city, s.country].filter(Boolean).join(", ") || "joy noma'lum"}{s.ip ? ` · ${s.ip}` : ""}</p>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              {isMine && <span style={{ background: C.blueBg, color: "#1D4ED8", padding: "2px 10px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>Shu qurilma</span>}
+              <span style={{ background: b.bg, color: b.c, padding: "2px 10px", borderRadius: 20, fontSize: 11, fontWeight: 800 }}>{isMine && !s.revoked ? "● Onlayn" : b.t}</span>
+            </div>
+            {!isMine && !s.revoked && !s.loggedOut && (
+              <span style={{ opacity: canManage ? 1 : 0.4, display: "inline-block" }}><Btn small color={C.red} ghost disabled={!canManage} onClick={() => revokeOne(s)}>🚪 Chiqarish</Btn></span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 12px", fontSize: 18, fontWeight: 900, color: C.text }}>🔐 Mening qurilmalarim</h2>
+      <Card style={{ marginBottom: 16 }}>
+        <h3 style={{ margin: "0 0 10px", fontSize: 14, fontWeight: 800, color: C.text }}>Shu qurilma</h3>
+        {mine ? row(mine, true) : <p style={{ margin: 0, fontSize: 13, color: C.textSub }}>Bu qurilma qayd etilmoqda...</p>}
+      </Card>
+      <Card>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+          <h3 style={{ margin: 0, fontSize: 14, fontWeight: 800, color: C.text }}>Boshqa qurilmalar ({others.length})</h3>
+          {others.length > 0 && <span style={{ opacity: canManage && activeOthers.length > 0 ? 1 : 0.4, display: "inline-block" }}><Btn small color={C.red} ghost disabled={!canManage || activeOthers.length === 0} onClick={revokeAllOthers}>🚪 Boshqa hammasidan chiqarish</Btn></span>}
+        </div>
+        {!canManage && (
+          <p style={{ margin: "0 0 10px", padding: "8px 12px", borderRadius: 8, background: C.orangeBg, color: "#B45309", fontSize: 12, fontWeight: 700 }}>
+            🔒 Xavfsizlik uchun yangi kirgan qurilma boshqa qurilmalarni 30 daqiqadan keyin chiqara oladi. {mine ? `Qoldi: ${mmss}` : ""}
+          </p>
+        )}
+        {others.length === 0 && <p style={{ margin: 0, fontSize: 13, color: C.textMuted }}>Boshqa qurilma yo'q. Hisobingizga boshqa telefon yoki kompyuterdan kirilsa, shu yerda ko'rinadi.</p>}
+        {others.map(s => row(s, false))}
+      </Card>
+    </div>
+  );
+}
+function DevicesPage({ user }) {
+  const manage = !!user && (isEga(user.role) || user.role === "admin");
+  return (
+    <div>
+      <h1 style={{ margin: "0 0 14px", fontSize: 22, fontWeight: 900, color: C.text }}>📱 Qurilmalar</h1>
+      <MyDevices user={user} />
+      {manage && <div style={{ marginTop: 28 }}><ManageDevices user={user} /></div>}
     </div>
   );
 }
@@ -5959,6 +6105,10 @@ function OwnerUsers() {
 }
 
 function getMenu(role) {
+  const m = getMenuBase(role);
+  return m.some(x => x.id === "devices") ? m : [...m, { id: "devices", label: "Qurilmalar", icon: "📱" }];
+}
+function getMenuBase(role) {
   if (role === "super_admin") return [...getMenu("admin"), { id: "requests", label: "So'rovlar", icon: "🔑" }];
   if (role === "owner") return [
     { id: "owner_dashboard", label: "Boshqaruv", icon: "👑" },
@@ -6233,7 +6383,7 @@ export default function App() {
   if (!user) return <><ToastHost /><LoginPage onLogin={handleLogin} /></>;
 
   // Yangi foydalanuvchi yoki vaqtinchalik parol bilan kirgan foydalanuvchi uchun birinchi kirish oqimi
-  if (user.welcomed === false || user.mustChange === true) return <><ToastHost /><FirstLoginFlow user={user} onUserUpdate={handleProfileUpdate} onLogout={() => { try { localStorage.removeItem("msmuz_user"); } catch {} setUser(null); }} /></>;
+  if (user.welcomed === false || user.mustChange === true) return <><ToastHost /><FirstLoginFlow user={user} onUserUpdate={handleProfileUpdate} onLogout={() => { markLoggedOut(user); try { localStorage.removeItem("msmuz_user"); } catch {} setUser(null); }} /></>;
 
   const menuItems = getMenu(user.role);
 
@@ -6278,6 +6428,7 @@ export default function App() {
                   date: new Date().toISOString().split("T")[0]
                 });
               }
+              markLoggedOut(user);
               localStorage.removeItem("msmuz_user");
               setUser(null);
             }} />
@@ -6299,6 +6450,7 @@ export default function App() {
                   date: new Date().toISOString().split("T")[0]
                 });
               }
+              markLoggedOut(user);
               localStorage.removeItem("msmuz_user");
               setUser(null);
             }} />
