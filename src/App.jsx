@@ -2107,7 +2107,7 @@ function DevicesPage({ user }) {
 }
 
 // Ruxsat so'rovi kelganda ega/adminga ko'rinadigan eslatma
-function AccessRequestBanner({ user, onOpen }) {
+function AccessRequestBanner({ user, onOpen, hide }) {
   const role = user && user.role;
   const ok = isEga(role) || role === "admin";
   const [n, setN] = useState(0);
@@ -2119,9 +2119,9 @@ function AccessRequestBanner({ user, onOpen }) {
     }, () => {});
     return () => off();
   }, [ok, role]);
-  if (!ok || n === 0) return null;
+  if (!ok || n === 0 || hide) return null;
   return (
-    <div onClick={onOpen} style={{ position: "fixed", top: 64, left: 0, right: 0, margin: "0 auto", width: "fit-content", maxWidth: "92vw", zIndex: 95, background: "#F97316", color: "#fff", padding: "8px 16px", borderRadius: 24, fontSize: 13, fontWeight: 800, cursor: "pointer", boxShadow: "0 8px 24px rgba(249,115,22,0.45)" }}>
+    <div onClick={onOpen} style={{ display: "block", margin: "0 auto 14px", width: "fit-content", maxWidth: "100%", background: "#F97316", color: "#fff", padding: "8px 16px", borderRadius: 24, fontSize: 13, fontWeight: 800, cursor: "pointer", boxShadow: "0 6px 18px rgba(249,115,22,0.35)" }}>
       📱 {n} ta qurilma ruxsat so'ramoqda. Ko'rish
     </div>
   );
@@ -2166,6 +2166,106 @@ function DarkTextFix({ active }) {
     return () => { mo.disconnect(); if (timer) clearTimeout(timer); };
   }, [active]);
   return null;
+}
+
+// ─── MAHSULOT RASMI: kameradan olish yoki galereyadan yuklash (yangi blok) ─
+// Rasm bazaga yozilishidan oldin siqiladi (telefon rasmi 3-10 MB bo'ladi, bazaga esa ~50 KB yoziladi)
+async function compressImage(file, maxSide = 720, quality = 0.72) {
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch {
+    bmp = await new Promise((res, rej) => {
+      const url = URL.createObjectURL(file);
+      const im = new Image();
+      im.onload = () => { URL.revokeObjectURL(url); res(im); };
+      im.onerror = () => { URL.revokeObjectURL(url); rej(new Error("img")); };
+      im.src = url;
+    });
+  }
+  const w = bmp.width || bmp.naturalWidth, h = bmp.height || bmp.naturalHeight;
+  if (!w || !h) throw new Error("size");
+  const sc = Math.min(1, maxSide / Math.max(w, h));
+  const cw = Math.max(1, Math.round(w * sc)), ch = Math.max(1, Math.round(h * sc));
+  const cv = document.createElement("canvas");
+  cv.width = cw; cv.height = ch;
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(bmp, 0, 0, cw, ch);
+  let out = cv.toDataURL("image/jpeg", quality);
+  if (out.length > 200000) out = cv.toDataURL("image/jpeg", 0.5);
+  return out;
+}
+function ProductImagePicker({ value, onChange, required = true }) {
+  const camRef = useRef(null);
+  const galRef = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const pick = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    setErr("");
+    if (!/^image\//.test(f.type || "image/")) { setErr("Faqat rasm fayli tanlang"); return; }
+    if (f.size > 30 * 1024 * 1024) { setErr("Rasm juda katta (30 MB dan kichik bo'lsin)"); return; }
+    setBusy(true);
+    try { onChange(await compressImage(f)); }
+    catch { setErr("Rasmni o'qib bo'lmadi. Boshqa rasm tanlang"); }
+    setBusy(false);
+  };
+  const kb = value ? Math.round(value.length * 0.75 / 1024) : 0;
+  return (
+    <div style={{ marginTop: 12, marginBottom: 12 }}>
+      <label style={{ display: "block", marginBottom: 6, fontSize: 12, fontWeight: 800, color: C.textSub, textTransform: "uppercase", letterSpacing: 0.3 }}>Mahsulot rasmi {required && <span style={{ color: C.red }}>*</span>}</label>
+      <div style={{ border: `2px dashed ${value ? C.green : (required ? C.red + "88" : C.border)}`, borderRadius: 12, padding: 12, textAlign: "center", background: "#fff", minHeight: 120, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        {value
+          ? <img src={value} alt="Mahsulot rasmi" style={{ maxHeight: 150, maxWidth: "100%", borderRadius: 8 }} />
+          : <div><div style={{ fontSize: 34, marginBottom: 4 }}>{busy ? "⏳" : "📷"}</div><p style={{ margin: 0, color: C.textSub, fontSize: 13 }}>{busy ? "Rasm tayyorlanmoqda..." : "Rasm hali tanlanmagan"}</p></div>}
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+        <Btn small ghost onClick={() => camRef.current && camRef.current.click()} disabled={busy}>📷 Rasmga olish</Btn>
+        <Btn small ghost onClick={() => galRef.current && galRef.current.click()} disabled={busy}>🖼 Rasm yuklash</Btn>
+        {value && <Btn small ghost color={C.red} onClick={() => onChange(null)} disabled={busy}>✕ O'chirish</Btn>}
+      </div>
+      <input ref={camRef} type="file" accept="image/*" capture="environment" onChange={pick} style={{ display: "none" }} data-testid="img-camera" />
+      <input ref={galRef} type="file" accept="image/*" onChange={pick} style={{ display: "none" }} data-testid="img-gallery" />
+      {value && !busy && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: "#15803D" }}>✔ Rasm tayyor ({kb} KB)</p>}
+      {!value && required && !busy && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>⚠️ Mahsulot rasmi majburiy</p>}
+      {err && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>{err}</p>}
+    </div>
+  );
+}
+// Mavjud mahsulotning rasmini qo'shish yoki almashtirish (ro'yxatdagi kichik tugma)
+function ProductImageEditButton({ path, img, name }) {
+  const [open, setOpen] = useState(false);
+  const [val, setVal] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    if (!val || busy) return;
+    setBusy(true);
+    try { await update(ref(db, path), { img: val }); msmToast("Rasm saqlandi", "ok"); setOpen(false); }
+    catch { msmToast("Saqlab bo'lmadi. Internetni tekshiring", "error"); }
+    setBusy(false);
+  };
+  return (
+    <>
+      <button type="button" title={img ? "Rasmni almashtirish" : "Rasm qo'shish"} onClick={() => { setVal(img || null); setOpen(true); }}
+        style={{ marginTop: 4, background: img ? "#F1F5F9" : C.orangeBg, color: img ? C.textSub : C.orange, border: "none", borderRadius: 6, padding: "2px 6px", fontSize: 10, fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>
+        {img ? "📷 Rasm" : "📷 Rasm yo'q"}
+      </button>
+      {open && (
+        <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 10000, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: 16, padding: 20, width: "100%", maxWidth: 400, maxHeight: "90vh", overflowY: "auto", textAlign: "left" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 900, color: "#1C1917" }}>Rasm: {name}</h3>
+              <button type="button" onClick={() => setOpen(false)} style={{ background: "transparent", border: "none", fontSize: 20, cursor: "pointer" }}>✕</button>
+            </div>
+            <ProductImagePicker value={val} onChange={setVal} />
+            <Btn full onClick={save} disabled={!val || busy}>{busy ? "Saqlanmoqda..." : "✅ Saqlash"}</Btn>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────
@@ -2610,7 +2710,7 @@ function ProductsAdminPage({ products, orders }) {
   const profitPct = costPrice && profit ? ((profit / parseFloat(costPrice)) * 100).toFixed(0) : 0;
 
   const save = () => {
-    if (!name || !shopPrice) return;
+    if (!name || !shopPrice || !imgData) return;
     push(ref(db, "products"), {
       id: Date.now(), name,
       costPrice: parseFloat(costPrice) || 0,
@@ -2698,13 +2798,8 @@ function ProductsAdminPage({ products, orders }) {
               <span style={{ color: profit >= 0 ? C.green : C.red, fontWeight: 900, fontSize: 15 }}>+{fmt(profit)} so'm ({profitPct}%)</span>
             </div>
           )}
-          <div style={{ marginTop: 12, marginBottom: 12 }}>
-            <div onClick={() => fileRef.current.click()} style={{ border: `2px dashed ${C.border}`, borderRadius: 12, padding: 20, textAlign: "center", cursor: "pointer", background: "#fff" }}>
-              {imgPreview ? <img src={imgPreview} alt="" style={{ maxHeight: 120, maxWidth: "100%", borderRadius: 8 }} /> : <div><div style={{ fontSize: 32, marginBottom: 6 }}>📷</div><p style={{ color: C.textSub, fontSize: 13, margin: 0 }}>Rasm yuklash</p></div>}
-            </div>
-            <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }} onChange={handleImg} />
-          </div>
-          <Btn onClick={save} disabled={!name || !shopPrice} full>✅ Saqlash</Btn>
+          <ProductImagePicker value={imgData} onChange={(d) => { setImgData(d); setImgPreview(d); }} />
+          <Btn onClick={save} disabled={!name || !shopPrice || !imgData} full>✅ Saqlash</Btn>
         </Card>
       )}
       {!products.length && !showForm && <div style={{ textAlign: "center", padding: 60, color: C.textMuted }}><div style={{ fontSize: 48, marginBottom: 12 }}>📦</div><p>Hali mahsulot qo'shilmagan</p></div>}
@@ -2714,6 +2809,7 @@ function ProductsAdminPage({ products, orders }) {
             <div style={{ width: "100%", height: 140, borderRadius: 10, overflow: "hidden", background: "#F1F5F9", marginBottom: 12, display: "flex", alignItems: "center", justifyContent: "center" }}>
               {p.img ? <img src={p.img} alt={p.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <span style={{ fontSize: 48 }}>💧</span>}
             </div>
+            <div style={{ margin: "-6px 0 8px" }}><ProductImageEditButton path={`products/${p._key}`} img={p.img} name={p.name} /></div>
             <p style={{ color: C.text, fontWeight: 700, fontSize: 14, margin: "0 0 6px" }}>{p.name}</p>
             <div style={{ marginBottom: 6 }}>
               {p.costPrice > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -2805,6 +2901,11 @@ function CreateOrderPage({ user, products, setActive, clients, skladProds = [] }
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
+    }).map(p => {
+      if (p.img) return p;
+      const nm = (p.name || "").trim().toLowerCase();
+      const hit = (skladProds || []).find(x => x.img && (x.name || "").trim().toLowerCase() === nm) || (products || []).find(x => x.img && (x.name || "").trim().toLowerCase() === nm);
+      return hit ? { ...p, img: hit.img } : p;
     });
   })();
 
@@ -4087,6 +4188,7 @@ function CRMPage({ orders, allProducts }) {
   const [spMinStock, setSpMinStock] = useState("");
   const [spWeight, setSpWeight] = useState("");
   const [spQty, setSpQty] = useState("");
+  const [spImg, setSpImg] = useState(null);
   const [settings, setSettings] = useState({ ballPercent: 2 });
   useEffect(() => {
     onValue(ref(db, "settings"), snap => { if(snap.val()) setSettings(s=>({...s,...snap.val()})); });
@@ -4168,12 +4270,12 @@ function CRMPage({ orders, allProducts }) {
     const shopProds = c.products ? Object.entries(c.products).map(([k,v])=>({...v,_key:k})) : [];
 
     const addShopProd = () => {
-      if (!spName || !spPrice) return;
+      if (!spName || !spPrice || !spImg) return;
       push(ref(db, `clients/${c._key}/products`), {
-        name: spName, costPrice: +spCost||0, price: +spPrice, unit: spUnit,
+        name: spName, img: spImg, costPrice: +spCost||0, price: +spPrice, unit: spUnit,
         minStock: +spMinStock||0, stock: +spQty||0, createdAt: new Date().toISOString().split("T")[0]
       });
-      setSpName(""); setSpCost(""); setSpPrice(""); setSpUnit("dona"); setSpMinStock(""); setSpQty("");
+      setSpName(""); setSpCost(""); setSpPrice(""); setSpUnit("dona"); setSpMinStock(""); setSpQty(""); setSpImg(null);
       setShopProdModal(false);
     };
 
@@ -4227,9 +4329,10 @@ function CRMPage({ orders, allProducts }) {
                   <p style={{ color:C.green, fontSize:12, fontWeight:700, margin:0 }}>💰 Foyda: +{fmt(+spPrice-+spCost)} so'm ({Math.round((+spPrice-+spCost)/(+spCost)*100)}%){spQty && +spQty>0 ? ` · Jami foyda: +${fmt((+spPrice-+spCost)*+spQty)} so'm` : ""}</p>
                 </div>
               )}
+              <ProductImagePicker value={spImg} onChange={setSpImg} />
               <div style={{ display:"flex", gap:8 }}>
                 <Btn full ghost onClick={() => setShopProdModal(false)}>Bekor</Btn>
-                <Btn full onClick={addShopProd} disabled={!spName||!spPrice}>✅ Saqlash</Btn>
+                <Btn full onClick={addShopProd} disabled={!spName||!spPrice||!spImg}>✅ Saqlash</Btn>
               </div>
             </div>
           </div>
@@ -5163,6 +5266,7 @@ function SkladPage({ clients, products, orders }) {
   const [spWeight, setSpWeight] = useState("");
   const [spUnit, setSpUnit] = useState("blok");
   const [spQty, setSpQty] = useState("");
+  const [spImg, setSpImg] = useState(null);
   const [spMinStock, setSpMinStock] = useState("10");
   const [skladLog, setSkladLog] = useState([]);
   const [showLog, setShowLog] = useState(false);
@@ -5180,10 +5284,10 @@ function SkladPage({ clients, products, orders }) {
   }, []);
 
   const saveSkladProd = async () => {
-    if (!spName || !spCost) return;
+    if (!spName || !spCost || !spImg) return;
     try {
       await push(ref(db, "sklad"), {
-        name: spName, costPrice: +spCost, price: +spPrice||0, weight: +spWeight||0,
+        name: spName, img: spImg, costPrice: +spCost, price: +spPrice||0, weight: +spWeight||0,
         unit: spUnit, qty: +spQty||0, stock: +spQty||0, minStock: +spMinStock||10,
         createdAt: new Date().toISOString().split("T")[0]
       });
@@ -5207,7 +5311,7 @@ function SkladPage({ clients, products, orders }) {
           }
         }
       }
-      setSpName(""); setSpCost(""); setSpPrice(""); setSpWeight(""); setSpUnit("blok"); setSpQty("");
+      setSpName(""); setSpCost(""); setSpPrice(""); setSpWeight(""); setSpUnit("blok"); setSpQty(""); setSpImg(null);
       setShowForm(false);
     } catch(e) {
       alert("Xato: " + e.message);
@@ -5300,7 +5404,8 @@ function SkladPage({ clients, products, orders }) {
               </p>
             </div>
           )}
-          <Btn full onClick={saveSkladProd} disabled={!spName||!spCost}>✅ Saqlash</Btn>
+          <ProductImagePicker value={spImg} onChange={setSpImg} />
+          <Btn full onClick={saveSkladProd} disabled={!spName||!spCost||!spImg}>✅ Saqlash</Btn>
         </Card>
       )}
 
@@ -5326,6 +5431,12 @@ function SkladPage({ clients, products, orders }) {
             const isLow = curStock <= (p.minStock||10);
             return (
             <div key={p._key} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"8px 0", borderBottom:`1px solid ${C.border}`, background: isLow ? "#FFF5F5" : "transparent" }}>
+              <div style={{ marginRight:10, textAlign:"center", flexShrink:0 }}>
+                <div style={{ width:52, height:52, borderRadius:10, overflow:"hidden", background:"#F1F5F9", display:"flex", alignItems:"center", justifyContent:"center" }}>
+                  {p.img ? <img src={p.img} alt={p.name} style={{ width:"100%", height:"100%", objectFit:"cover" }} /> : <span style={{ fontSize:24 }}>💧</span>}
+                </div>
+                <ProductImageEditButton path={`sklad/${p._key}`} img={p.img} name={p.name} />
+              </div>
               <div style={{ flex:1 }}>
                 <div style={{ display:"flex", alignItems:"center", gap:6, marginBottom:2 }}>
                   <input
@@ -6420,7 +6531,7 @@ export default function App() {
       <MotionStyles />
       <ToastHost />
       <MobileTopbar user={user} notifications={notifications} setNotifications={setNotifications} ownerMsgs={ownerMsgs} onProfile={() => setShowProfile(true)} />
-      <div style={{ flex: 1, overflowY: "auto", padding: "16px 14px", paddingBottom: 80 }}><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "16px 14px", paddingBottom: 80 }}><AccessRequestBanner user={user} hide={active === "devices"} onOpen={() => setActive("devices")} /><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
       <MobileNav menuItems={menuItems} active={active} setActive={setActive} onLogout={() => {
               if (user && user.role !== 'super_admin' && user.role !== 'admin') {
                 push(ref(db, `worktime/${user._key || user.id}`), {
@@ -6433,7 +6544,6 @@ export default function App() {
               setUser(null);
             }} />
       {profileModal}
-      <AccessRequestBanner user={user} onOpen={() => setActive("devices")} />
       <DarkTextFix active={dark} />
       <ScrollButtons mobile />
     </div>
@@ -6487,10 +6597,9 @@ export default function App() {
             <div onClick={() => setShowProfile(true)} style={{ cursor: "pointer" }} title="Profil"><Av name={user.name} size={30} color={ROLE_COLORS[user.role] || C.primary} /></div>
           </div>
         </div>
-        <div style={{ flex: 1, overflowY: "auto", padding: 20 }}><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
+        <div style={{ flex: 1, overflowY: "auto", padding: 20 }}><AccessRequestBanner user={user} hide={active === "devices"} onOpen={() => setActive("devices")} /><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
       </div>
       {profileModal}
-      <AccessRequestBanner user={user} onOpen={() => setActive("devices")} />
       <DarkTextFix active={dark} />
       <ScrollButtons />
     </div>
