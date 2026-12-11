@@ -10,6 +10,8 @@
 //   FIREBASE_DB_SECRET       — baza qoidalari yopilganda kerak bo'ladi
 //   CONTACT_TEXT             — "Aloqa" tugmasi matni
 
+import { detectIntent, INTENT_BUTTON } from "./ai.js";
+
 const TG = "https://api.telegram.org";
 const env = (k, d = "") => process.env[k] || d;
 
@@ -295,6 +297,17 @@ async function onMessage(msg) {
     return;
   }
   if (text === BTN_CONTACT) { await say(chatId, env("CONTACT_TEXT", "Savol yoki taklif bo'lsa, administratorga yozing.")); return; }
+  const intent = await detectIntent(text);
+  if (intent && INTENT_BUTTON[intent]) {
+    return onMessage({ ...msg, text: INTENT_BUTTON[intent] });
+  }
+  if (intent === "admin") {
+    const admins = env("ADMIN_CHAT_IDS").split(",").map(s => s.trim()).filter(Boolean);
+    const who = chat.name || "do'kon";
+    for (const a of admins) { try { await say(a, `💬 ${who} administrator bilan gaplashmoqchi:\n«${text}»`); } catch {} }
+    await say(chatId, "Administrator tez orada javob beradi. ⏳", { reply_markup: mainMenu(!!chat.clientKey) });
+    return;
+  }
   await say(chatId, "Pastdagi tugmalardan foydalaning 👇", { reply_markup: mainMenu(!!chat.clientKey) });
 }
 
