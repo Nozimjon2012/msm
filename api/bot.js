@@ -84,11 +84,19 @@ async function loadCatalog(chat) {
     if (client && client.products) { items = Object.entries(client.products).map(([k, v]) => ({ ...v, _key: k })); source = "client"; }
   }
   if (!items.length) { items = skladList.filter(p => Number(p.price) > 0); source = "sklad"; }
+  const skladByName = {};
+  for (const sk of skladList) if (sk.name) skladByName[norm(sk.name)] = sk;
   const imgOf = (p) => p.img || (skladList.find(x => x.img && norm(x.name) === norm(p.name)) || {}).img || null;
   return items.filter(p => p.name).map(p => {
     const custom = client && client.customPrices && client.customPrices[p._key];
-    const stock = p.stock != null ? Number(p.stock) : (p.qty != null ? Number(p.qty) : null);
+    // Mavjudlik: ombor (sklad) qoldig'i. Do'kon mahsulotining o'z "stock"i ko'pincha 0 bo'ladi (ilova uni 0 bilan yaratadi), shuning uchun cheklov sifatida ishlatilmaydi.
+    const own = p.stock != null ? Number(p.stock) : (p.qty != null ? Number(p.qty) : null);
+    const sk = skladByName[norm(p.name)];
+    let stock;
+    if (sk) stock = sk.stock != null ? Number(sk.stock) : (sk.qty != null ? Number(sk.qty) : null);
+    else stock = (source === "client" && !(own > 0)) ? null : own;
     return {
+      ownStock: own,
       key: p._key, name: p.name, unit: p.unit === "quti" ? "blok" : (p.unit || "dona"),
       price: Number(custom || p.price || 0), stock, img: imgOf(p), costPrice: Number(p.costPrice) || 0, weight: Number(p.weight) || 0, source,
     };
@@ -210,16 +218,22 @@ async function placeOrder(chatId, chat) {
     const earned = Math.round(total * (settings.ballPercent || 2) / 100);
     if (earned > 0) upd.balls = (client.balls || 0) + earned;
     await dbPatch(`clients/${chat.clientKey}`, upd);
+    for (const l of lines) {
+      if (l.p.source === "client" && l.p.ownStock != null) {
+        await dbPatch(`clients/${chat.clientKey}/products/${l.p.key}`, { stock: Math.max(0, (l.p.ownStock || 0) - l.qty) });
+      }
+    }
+  }
+  // Ombor (sklad) qoldig'i: do'koni tanilmagan buyurtmada ham kamayadi
+  {
     const sklad = (await dbGet("sklad")) || {};
     for (const l of lines) {
-      if (l.p.source === "client") {
-        await dbPatch(`clients/${chat.clientKey}/products/${l.p.key}`, { stock: Math.max(0, (l.p.stock || 0) - l.qty) });
-      }
       for (const [sk, sv] of Object.entries(sklad)) {
         if (norm(sv.name) === norm(l.p.name)) {
-          const cur = sv.stock || sv.qty || 0;
+          const cur = Number(sv.stock != null ? sv.stock : (sv.qty || 0));
           const next = Math.max(0, cur - l.qty);
           await dbPatch(`sklad/${sk}`, { stock: next, qty: next });
+          sv.stock = next; sv.qty = next;
           await dbPush("sklad_log", { type: "chiqim", name: l.p.name, qty: l.qty, unit: l.p.unit, time: Date.now(), date: today(), by: "Telegram bot", oldStock: cur, newStock: next });
           break;
         }

@@ -3432,6 +3432,7 @@ function OrdersPage({ user, orders, onApprove, onDelete, onDeliver, clients, deb
                   ))}
                 </div>
               )}
+              {o.status === "delivered" && <DeliveryProofView order={o} />}
               {(o.nasiya > 0) && (
                 <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" }}>
                   <span style={{ background:C.redBg, color:C.red, fontSize:11, fontWeight:700, padding:"2px 8px", borderRadius:6 }}>⚠️ Nasiya: {fmt(o.nasiya)} so'm</span>
@@ -6241,6 +6242,8 @@ function getMenuBase(role) {
     { id: "xarajat", label: "Xarajatlar", icon: "🧾" },
     { id: "reports", label: "Hisobot", icon: "📊" },
     { id: "workers_admin", label: "Ishchilar", icon: "👷" },
+    { id: "tasks", label: "Vazifalar", icon: "✅" },
+    { id: "debt_due", label: "Qarz va akt", icon: "⏰" },
     { id: "devices", label: "Qurilmalar", icon: "📱" },
     { id: "calendar", label: "Kalendar", icon: "📅" },
     { id: "settings", label: "Sozlamalar", icon: "⚙️" },
@@ -6250,6 +6253,7 @@ function getMenuBase(role) {
     { id: "dashboard", label: "Statistika", icon: "📊" },
     { id: "create_order", label: "Buyurtma", icon: "➕" },
     { id: "orders", label: "Buyurtmalarim", icon: "📋" },
+    { id: "tasks", label: "Vazifalar", icon: "✅" },
     { id: "returns", label: "Qaytarma", icon: "📥" },
     { id: "xarajat", label: "Xarajat", icon: "🧾" },
     { id: "search", label: "Qidiruv", icon: "🔍" },
@@ -6283,6 +6287,366 @@ function getMenuBase(role) {
   return [{ id: "dashboard", label: "Bosh sahifa", icon: "🏠" }];
 }
 
+// ─── YANGI BLOK: YETKAZISH TASDIG'I, VAZIFALAR, QARZ MUDDATI, AKT SVERKI ───
+function ymdLocal(d = new Date()) { const p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; }
+function escHtml(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+const NEWB_INP = { width: "100%", padding: "11px 14px", borderRadius: 10, border: `1.5px solid ${C.border}`, fontSize: 14, outline: "none", color: C.text, background: "#F8FAFF", fontFamily: "inherit", boxSizing: "border-box", marginBottom: 10 };
+
+// 2. Yetkazish tasdig'i: rasm (siqilgan) + imzo + vaqt + GPS
+function SignaturePad({ onChange }) {
+  const cvRef = useRef(null);
+  const drawing = useRef(false);
+  const dirty = useRef(false);
+  const paint = () => { const cv = cvRef.current; if (!cv) return; const ctx = cv.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cv.width, cv.height); ctx.lineWidth = 2.6; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#0F172A"; };
+  useEffect(() => { paint(); }, []);
+  const pos = (e) => { const cv = cvRef.current; const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) * cv.width / r.width, y: (e.clientY - r.top) * cv.height / r.height }; };
+  const down = (e) => { e.preventDefault(); const cv = cvRef.current; try { cv.setPointerCapture(e.pointerId); } catch {} const ctx = cv.getContext("2d"); const p = pos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + 0.1, p.y + 0.1); ctx.stroke(); drawing.current = true; dirty.current = true; };
+  const move = (e) => { if (!drawing.current) return; e.preventDefault(); const ctx = cvRef.current.getContext("2d"); const p = pos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); };
+  const up = () => { if (!drawing.current) return; drawing.current = false; onChange(cvRef.current.toDataURL("image/png")); };
+  const clear = () => { paint(); dirty.current = false; onChange(null); };
+  return (
+    <div>
+      <canvas ref={cvRef} width={480} height={180} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onPointerLeave={up}
+        style={{ width: "100%", height: 150, background: "#fff", border: `2px dashed ${C.primary}`, borderRadius: 12, touchAction: "none", display: "block" }} />
+      <div style={{ textAlign: "right", marginTop: 6 }}>
+        <button onClick={clear} style={{ background: "transparent", border: "none", color: C.red, fontWeight: 700, fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>🧹 Tozalash</button>
+      </div>
+    </div>
+  );
+}
+
+function DeliverModal({ order, onCancel, onConfirm }) {
+  const camRef = useRef(null);
+  const [photo, setPhoto] = useState(null);
+  const [sign, setSign] = useState(null);
+  const [gps, setGps] = useState(undefined);
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => { let alive = true; getExactGeo().then(g => { if (alive) setGps(g || null); }); return () => { alive = false; }; }, []);
+  const pick = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    setBusy(true);
+    try { setPhoto(await compressImage(f, 720, 0.6)); } catch { msmToast("Rasmni o'qib bo'lmadi. Qaytadan oling", "error"); }
+    setBusy(false);
+  };
+  const ready = !!photo && !!sign && !saving;
+  const go = async () => {
+    if (!ready) return;
+    setSaving(true);
+    try { await onConfirm({ photo, signature: sign, time: new Date().toISOString(), ts: Date.now(), gps: gps || null }); }
+    catch { msmToast("Saqlashda xatolik. Qaytadan urinib ko'ring", "error"); setSaving(false); }
+  };
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }}>
+      <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: "100%", maxWidth: 440, maxHeight: "94vh", overflowY: "auto" }}>
+        <h3 style={{ color: C.text, fontWeight: 900, fontSize: 17, margin: "0 0 2px" }}>✅ Yetkazishni tasdiqlash</h3>
+        <p style={{ color: C.textSub, fontSize: 13, margin: "0 0 14px" }}>{order.id} · {order.customer}</p>
+
+        <label style={{ ...NB_LABEL }}>1. Yetkazilgan tovar rasmi *</label>
+        <input ref={camRef} type="file" accept="image/*" capture="environment" onChange={pick} style={{ display: "none" }} />
+        {photo ? (
+          <div style={{ marginBottom: 14 }}>
+            <img src={photo} alt="Yetkazish" style={{ width: "100%", maxHeight: 220, objectFit: "cover", borderRadius: 12, display: "block" }} />
+            <button onClick={() => camRef.current && camRef.current.click()} style={{ background: "transparent", border: "none", color: C.primary, fontWeight: 700, fontSize: 12, cursor: "pointer", marginTop: 6, fontFamily: "inherit" }}>🔄 Qayta olish</button>
+          </div>
+        ) : (
+          <div onClick={() => !busy && camRef.current && camRef.current.click()} style={{ border: `2px dashed ${C.primary}`, borderRadius: 12, padding: 22, textAlign: "center", cursor: "pointer", background: "#F8FAFF", marginBottom: 14 }}>
+            <div style={{ fontSize: 34 }}>{busy ? "⏳" : "📷"}</div>
+            <p style={{ margin: 0, color: C.textSub, fontSize: 13 }}>{busy ? "Rasm tayyorlanmoqda..." : "Rasmga olish uchun bosing"}</p>
+          </div>
+        )}
+
+        <label style={{ ...NB_LABEL }}>2. Qabul qiluvchi imzosi *</label>
+        <SignaturePad onChange={setSign} />
+
+        <div style={{ background: "#F0F7FF", borderRadius: 10, padding: "10px 12px", margin: "8px 0 14px", fontSize: 12, color: C.textSub }}>
+          <div>🕒 Vaqt: <b style={{ color: C.text }}>{fmtDateTime(new Date().toISOString())}</b> (tasdiqlanganda yoziladi)</div>
+          <div style={{ marginTop: 4 }}>📍 GPS: {gps === undefined ? <b style={{ color: C.orange }}>aniqlanmoqda...</b> : gps ? <b style={{ color: C.green }}>aniqlandi (±{gps.acc} m)</b> : <b style={{ color: C.red }}>aniqlanmadi (joylashuvga ruxsat bering)</b>}</div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8 }}>
+          <Btn full ghost onClick={onCancel} disabled={saving}>Bekor</Btn>
+          <Btn full color={C.green} onClick={go} disabled={!ready}>{saving ? "Saqlanmoqda..." : "✅ Tasdiqlash"}</Btn>
+        </div>
+        {(!photo || !sign) && <p style={{ color: C.textMuted, fontSize: 11, margin: "8px 0 0", textAlign: "center" }}>Rasm va imzo bo'lmaguncha tasdiqlab bo'lmaydi</p>}
+      </div>
+    </div>
+  );
+}
+
+function DeliveryProofView({ order }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [zoom, setZoom] = useState(null);
+  if (!order.hasProof) return null;
+  const load = async () => {
+    if (open) { setOpen(false); return; }
+    setOpen(true);
+    if (data) return;
+    setLoading(true);
+    try { const s = await get(ref(db, `deliveries/${order._key}`)); setData(s.val() || {}); } catch { setData({}); }
+    setLoading(false);
+  };
+  return (
+    <div style={{ marginTop: 6 }}>
+      {zoom && <ImageModal src={zoom.src} name={zoom.name} onClose={() => setZoom(null)} />}
+      <button onClick={load} style={{ background: C.greenBg, color: C.green, border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>📸 Yetkazish tasdig'i {open ? "▲" : "▼"}</button>
+      {open && (
+        <div style={{ background: "#F8FAFF", borderRadius: 10, padding: 10, marginTop: 6 }}>
+          {loading && <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>Yuklanmoqda...</p>}
+          {data && (
+            <>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {data.photo && <img src={data.photo} alt="Tovar" onClick={() => setZoom({ src: data.photo, name: "Yetkazilgan tovar" })} style={{ width: 110, height: 80, objectFit: "cover", borderRadius: 8, cursor: "pointer" }} />}
+                {data.signature && <img src={data.signature} alt="Imzo" onClick={() => setZoom({ src: data.signature, name: "Imzo" })} style={{ width: 110, height: 80, objectFit: "contain", background: "#fff", border: `1px solid ${C.border}`, borderRadius: 8, cursor: "pointer" }} />}
+              </div>
+              <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textSub }}>🕒 {data.time ? fmtDateTime(data.time) : "—"}</p>
+              {data.gps ? <a href={`https://www.google.com/maps?q=${data.gps.lat},${data.gps.lng}`} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: C.primary, fontWeight: 700 }}>📍 Xaritada ko'rish (±{data.gps.acc} m)</a> : <p style={{ margin: 0, fontSize: 12, color: C.textMuted }}>📍 GPS yozilmagan</p>}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 3. Ishchi vazifalari
+function TasksPage({ user }) {
+  const isAdmin = user.role === "admin" || user.role === "super_admin";
+  const myKey = user._key || user.id;
+  const [tasks, setTasks] = useState([]);
+  const [workers, setWorkers] = useState([]);
+  const [showForm, setShowForm] = useState(false);
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [who, setWho] = useState("");
+  const [due, setDue] = useState("");
+  useEffect(() => {
+    const o1 = onValue(ref(db, "tasks"), s => { const d = s.val() || {}; setTasks(Object.entries(d).map(([k, v]) => ({ ...v, _key: k }))); });
+    const o2 = onValue(ref(db, "users"), s => { const d = s.val() || {}; setWorkers(Object.entries(d).map(([k, v]) => ({ ...v, _key: k })).filter(u => !["owner", "admin", "super_admin"].includes(u.role))); });
+    return () => { try { o1(); o2(); } catch {} };
+  }, []);
+  const add = async () => {
+    const w = workers.find(x => x._key === who);
+    if (!title.trim() || !w) { msmToast("Vazifa nomi va ishchini tanlang", "error"); return; }
+    await push(ref(db, "tasks"), { title: title.trim(), text: text.trim(), assigneeKey: w._key, assigneeName: w.name || "", due: due || "", status: "open", createdBy: user.name, createdAt: Date.now() });
+    setTitle(""); setText(""); setWho(""); setDue(""); setShowForm(false);
+    msmToast("Vazifa berildi", "ok");
+  };
+  const done = (t) => update(ref(db, `tasks/${t._key}`), { status: "done", doneAt: Date.now(), doneBy: user.name });
+  const reopen = (t) => update(ref(db, `tasks/${t._key}`), { status: "open", doneAt: null, doneBy: null });
+  const del = async (t) => { if (!(await msmConfirm("Vazifa o'chirilsinmi?"))) return; set(ref(db, `tasks/${t._key}`), null); };
+  const mine = isAdmin ? tasks : tasks.filter(t => t.assigneeKey === myKey || t.assigneeKey === user._key || t.assigneeKey === user.id);
+  const list = [...mine].sort((a, b) => (a.status === "done") - (b.status === "done") || (b.createdAt || 0) - (a.createdAt || 0));
+  const openCount = mine.filter(t => t.status !== "done").length;
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 8, flexWrap: "wrap" }}>
+        <h1 style={{ fontSize: 22, fontWeight: 900, color: C.text, margin: 0 }}>Vazifalar ✅ <span style={{ fontSize: 13, color: C.textSub, fontWeight: 700 }}>({openCount} ta ochiq)</span></h1>
+        {isAdmin && <Btn onClick={() => setShowForm(!showForm)}>{showForm ? "Bekor" : "+ Vazifa berish"}</Btn>}
+      </div>
+      {isAdmin && showForm && (
+        <Card style={{ marginBottom: 14 }}>
+          <label style={NB_LABEL}>Ishchi</label>
+          <select value={who} onChange={e => setWho(e.target.value)} style={NEWB_INP}>
+            <option value="">— tanlang —</option>
+            {workers.map(w => <option key={w._key} value={w._key}>{w.name} ({getJobInfo(w.role).label})</option>)}
+          </select>
+          <label style={NB_LABEL}>Vazifa nomi</label>
+          <input value={title} onChange={e => setTitle(e.target.value)} placeholder="Masalan: Do'kon qarzini undirish" style={NEWB_INP} />
+          <label style={NB_LABEL}>Izoh (ixtiyoriy)</label>
+          <textarea value={text} onChange={e => setText(e.target.value)} rows={3} style={{ ...NEWB_INP, resize: "vertical" }} />
+          <label style={NB_LABEL}>Muddat (ixtiyoriy)</label>
+          <input type="date" value={due} onChange={e => setDue(e.target.value)} style={NEWB_INP} />
+          <Btn full onClick={add} disabled={!title.trim() || !who}>Vazifani yuborish</Btn>
+        </Card>
+      )}
+      {!list.length && <div style={{ textAlign: "center", padding: 60, color: C.textMuted }}><div style={{ fontSize: 48, marginBottom: 10 }}>📭</div><p style={{ margin: 0 }}>Vazifa yo'q</p></div>}
+      {list.map(t => {
+        const isDone = t.status === "done";
+        const late = !isDone && t.due && t.due < ymdLocal();
+        return (
+          <Card key={t._key} style={{ marginBottom: 10, borderLeft: `4px solid ${isDone ? C.green : late ? C.red : C.yellow}`, opacity: isDone ? 0.8 : 1 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "flex-start", flexWrap: "wrap" }}>
+              <div style={{ flex: 1, minWidth: 180 }}>
+                <p style={{ margin: "0 0 3px", fontWeight: 800, fontSize: 15, color: C.text, textDecoration: isDone ? "line-through" : "none" }}>{t.title}</p>
+                {t.text && <p style={{ margin: "0 0 4px", fontSize: 13, color: C.textSub, whiteSpace: "pre-wrap" }}>{t.text}</p>}
+                <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>
+                  {isAdmin && <>👤 {t.assigneeName} · </>}🗓 {t.createdAt ? fmtDateTime(new Date(t.createdAt).toISOString()) : ""}
+                  {t.due && <span style={{ color: late ? C.red : C.textSub, fontWeight: late ? 800 : 500 }}> · ⏰ muddat: {t.due}{late ? " (o'tib ketdi)" : ""}</span>}
+                </p>
+                {isDone && <p style={{ margin: "3px 0 0", fontSize: 12, color: C.green, fontWeight: 700 }}>✅ Bajarildi{t.doneAt ? " · " + fmtDateTime(new Date(t.doneAt).toISOString()) : ""}</p>}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {!isDone && !isAdmin && <Btn small color={C.green} onClick={() => done(t)}>✅ Bajarildi</Btn>}
+                {!isDone && isAdmin && <Btn small ghost color={C.green} onClick={() => done(t)}>✓ Bajarildi deb belgilash</Btn>}
+                {isDone && isAdmin && <Btn small ghost color={C.orange} onClick={() => reopen(t)}>↩ Qayta ochish</Btn>}
+                {isAdmin && <Btn small ghost color={C.red} onClick={() => del(t)}>🗑</Btn>}
+              </div>
+            </div>
+          </Card>
+        );
+      })}
+    </div>
+  );
+}
+
+// 4 + 5 + 6. Qarz muddati, Akt sverki PDF, Onlayn to'lov (tez orada)
+function buildActHtml({ company, client, from, to, rows, opening, closing, sumTotal, sumPaid }) {
+  const body = rows.map((r, i) => `<tr><td>${i + 1}</td><td>${escHtml(r.date)}</td><td>${escHtml(r.id)}</td><td class="n">${fmt(r.total)}</td><td class="n">${fmt(r.paid)}</td><td class="n">${fmt(r.nasiya)}</td></tr>`).join("");
+  return `<!DOCTYPE html><html lang="uz"><head><meta charset="utf-8"><title>Akt sverki — ${escHtml(client.name)}</title>
+<style>
+@page{size:A4;margin:16mm}
+*{box-sizing:border-box}
+body{font-family:'Segoe UI',Arial,sans-serif;color:#111;font-size:13px;margin:0;padding:18px}
+h1{font-size:20px;text-align:center;margin:0 0 4px}
+.sub{text-align:center;color:#555;margin:0 0 16px}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{border:1px solid #333;padding:6px 8px;text-align:left}
+th{background:#eee}
+.n{text-align:right;white-space:nowrap}
+.tot td{font-weight:800;background:#f6f6f6}
+.sign{display:flex;justify-content:space-between;gap:30px;margin-top:46px}
+.sign div{flex:1;border-top:1px solid #333;padding-top:6px;text-align:center}
+.np{text-align:center;margin-bottom:12px}
+@media print{.np{display:none}}
+</style></head><body>
+<div class="np"><button onclick="window.print()" style="background:#1E6FFF;color:#fff;border:none;padding:9px 22px;border-radius:8px;font-size:14px;font-weight:bold;cursor:pointer">🖨️ Chop etish / PDF qilib saqlash</button></div>
+<h1>AKT SVERKI</h1>
+<p class="sub">O'zaro hisob-kitoblarni solishtirish dalolatnomasi</p>
+<p><b>Davr:</b> ${escHtml(from)} — ${escHtml(to)}</p>
+<p><b>Tomonlar:</b> ${escHtml(company)} (sotuvchi) va ${escHtml(client.name)} (xaridor)${client.phone ? ", tel: " + escHtml(client.phone) : ""}</p>
+<table>
+<tr><th>№</th><th>Sana</th><th>Buyurtma</th><th>Jami summa (so'm)</th><th>To'langan (so'm)</th><th>Qarz (so'm)</th></tr>
+<tr><td colspan="5"><b>Davr boshiga qarz</b></td><td class="n"><b>${fmt(opening)}</b></td></tr>
+${body || `<tr><td colspan="6" style="text-align:center;color:#777">Bu davrda buyurtma yo'q</td></tr>`}
+<tr class="tot"><td colspan="3">Davr bo'yicha jami</td><td class="n">${fmt(sumTotal)}</td><td class="n">${fmt(sumPaid)}</td><td class="n">${fmt(sumTotal - sumPaid)}</td></tr>
+<tr class="tot"><td colspan="5">Davr oxiriga qarz</td><td class="n">${fmt(closing)}</td></tr>
+</table>
+<p style="margin-top:14px">Yuqoridagi ma'lumotlar bo'yicha ${escHtml(to)} holatiga ${closing > 0 ? escHtml(client.name) + "ning " + escHtml(company) + " oldidagi qarzi <b>" + fmt(closing) + " so'm</b>" : "tomonlarning o'zaro qarzi <b>yo'q</b>"}.</p>
+<div class="sign"><div>${escHtml(company)}<br>(sotuvchi) imzo / muhr</div><div>${escHtml(client.name)}<br>(xaridor) imzo / muhr</div></div>
+<p style="margin-top:22px;color:#777;font-size:11px">Hujjat ${escHtml(fmtDateTime(new Date().toISOString()))} da tayyorlandi.</p>
+</body></html>`;
+}
+
+function DebtDuePage({ orders, clients }) {
+  const [tab, setTab] = useState("due");
+  const today = ymdLocal();
+  const debtOrders = (orders || []).filter(o => (o.nasiya || 0) > 0 && o.status !== "cancelled");
+  const rank = (o) => (o.dueDate && o.dueDate < today ? 0 : o.dueDate ? 1 : 2);
+  const list = [...debtOrders].sort((a, b) => rank(a) - rank(b) || (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || (a.date || "").localeCompare(b.date || ""));
+  const overdue = debtOrders.filter(o => o.dueDate && o.dueDate < today);
+  const sumAll = debtOrders.reduce((s, o) => s + (o.nasiya || 0), 0);
+  const sumOver = overdue.reduce((s, o) => s + (o.nasiya || 0), 0);
+  const setDue = (o, v) => update(ref(db, `orders/${o._key}`), { dueDate: v || null });
+
+  // Akt sverki
+  const [cKey, setCKey] = useState("");
+  const [from, setFrom] = useState(() => { const d = new Date(); d.setDate(1); return ymdLocal(d); });
+  const [to, setTo] = useState(ymdLocal());
+  const [company, setCompany] = useState("MSMUZ");
+  useEffect(() => { get(ref(db, "settings")).then(s => { const v = s.val(); if (v && v.companyName) setCompany(v.companyName); }).catch(() => {}); }, []);
+  const sortedClients = [...(clients || [])].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const client = sortedClients.find(c => c._key === cKey);
+  const calc = () => {
+    if (!client) return null;
+    const mine = (orders || []).filter(o => o.status !== "cancelled" && (o.clientKey === client._key || (o.customer || "") === client.name));
+    const before = mine.filter(o => (o.date || "") < from);
+    const rows = mine.filter(o => (o.date || "") >= from && (o.date || "") <= to).sort((a, b) => (a.date || "").localeCompare(b.date || "")).map(o => ({ date: o.date || "", id: o.id || "", total: o.total || 0, paid: o.paid || 0, nasiya: o.nasiya || 0 }));
+    const opening = before.reduce((s, o) => s + (o.nasiya || 0), 0);
+    const sumTotal = rows.reduce((s, o) => s + o.total, 0);
+    const sumPaid = rows.reduce((s, o) => s + o.paid, 0);
+    return { rows, opening, sumTotal, sumPaid, closing: opening + sumTotal - sumPaid };
+  };
+  const r = calc();
+  const openAkt = () => {
+    if (!client || !r) { msmToast("Avval hamkorni tanlang", "error"); return; }
+    if (from > to) { msmToast("Boshlanish sanasi tugash sanasidan keyin bo'lmasin", "error"); return; }
+    const w = window.open("", "_blank");
+    if (!w) { msmToast("Brauzer oynani blokladi. Popup-ga ruxsat bering", "error"); return; }
+    w.document.write(buildActHtml({ company, client, from, to, ...r }));
+    w.document.close();
+    try { w.focus(); setTimeout(() => { try { w.print(); } catch {} }, 500); } catch {}
+  };
+  const tabBtn = (id, label) => <button onClick={() => setTab(id)} style={{ padding: "9px 16px", borderRadius: 10, border: "none", cursor: "pointer", fontWeight: 800, fontSize: 13, fontFamily: "inherit", background: tab === id ? C.primary : "#F1F5F9", color: tab === id ? "#fff" : C.textSub }}>{label}</button>;
+
+  return (
+    <div>
+      <h1 style={{ fontSize: 22, fontWeight: 900, color: C.text, margin: "0 0 14px" }}>Qarz va akt ⏰</h1>
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>{tabBtn("due", "⏰ Qarz muddati")}{tabBtn("akt", "📄 Akt sverki")}</div>
+
+      {tab === "due" && (
+        <>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 14 }}>
+            <Stat label="Jami nasiya" value={fmt(sumAll) + " so'm"} icon="💰" color={C.orange} />
+            <Stat label="Muddati o'tgan" value={fmt(sumOver) + " so'm"} icon="🚨" color={C.red} />
+            <Stat label="O'tgan buyurtmalar" value={overdue.length + " ta"} icon="⏰" color={C.red} />
+          </div>
+          {!list.length && <div style={{ textAlign: "center", padding: 50, color: C.green, fontWeight: 700 }}>✅ Nasiya buyurtma yo'q</div>}
+          {list.map(o => {
+            const isOver = o.dueDate && o.dueDate < today;
+            const days = isOver ? Math.max(1, Math.round((Date.parse(today) - Date.parse(o.dueDate)) / 86400000)) : 0;
+            return (
+              <Card key={o._key} style={{ marginBottom: 10, background: isOver ? C.redBg : C.card, borderLeft: `4px solid ${isOver ? C.red : o.dueDate ? C.yellow : C.border}` }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "flex-start" }}>
+                  <div style={{ flex: 1, minWidth: 170 }}>
+                    <p style={{ margin: "0 0 2px", fontWeight: 800, fontSize: 15, color: isOver ? C.red : C.text }}>{o.customer}</p>
+                    <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>{o.id} · {o.date}{o.agent ? " · 👤 " + o.agent : ""}</p>
+                    {isOver && <p style={{ margin: "4px 0 0", fontSize: 12, fontWeight: 800, color: C.red }}>🚨 {days} kun kechikdi (muddat: {o.dueDate})</p>}
+                    {!isOver && !o.dueDate && <p style={{ margin: "4px 0 0", fontSize: 12, color: C.textMuted }}>Muddat belgilanmagan</p>}
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <p style={{ margin: "0 0 6px", fontWeight: 900, fontSize: 15, color: C.red }}>{fmt(o.nasiya)} so'm</p>
+                    <label style={{ fontSize: 10, fontWeight: 700, color: C.textSub, display: "block", textTransform: "uppercase" }}>To'lov sanasi</label>
+                    <input type="date" value={o.dueDate || ""} onChange={e => setDue(o, e.target.value)} style={{ padding: "6px 8px", borderRadius: 8, border: `1.5px solid ${isOver ? C.red : C.border}`, fontSize: 13, fontFamily: "inherit", background: "#fff", color: C.text }} />
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </>
+      )}
+
+      {tab === "akt" && (
+        <Card style={{ maxWidth: 520 }}>
+          <label style={NB_LABEL}>Hamkor</label>
+          <select value={cKey} onChange={e => setCKey(e.target.value)} style={NEWB_INP}>
+            <option value="">— tanlang —</option>
+            {sortedClients.map(c => <option key={c._key} value={c._key}>{c.name}</option>)}
+          </select>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div><label style={NB_LABEL}>Boshlanish</label><input type="date" value={from} onChange={e => setFrom(e.target.value)} style={NEWB_INP} /></div>
+            <div><label style={NB_LABEL}>Tugash</label><input type="date" value={to} onChange={e => setTo(e.target.value)} style={NEWB_INP} /></div>
+          </div>
+          {r && (
+            <div style={{ background: "#F0F7FF", borderRadius: 10, padding: "10px 14px", marginBottom: 12, fontSize: 13, color: C.text }}>
+              <div>Buyurtmalar: <b>{r.rows.length} ta</b></div>
+              <div>Davr boshiga qarz: <b>{fmt(r.opening)} so'm</b></div>
+              <div>Jami: <b>{fmt(r.sumTotal)}</b> · To'langan: <b style={{ color: C.green }}>{fmt(r.sumPaid)}</b></div>
+              <div>Davr oxiriga qarz: <b style={{ color: r.closing > 0 ? C.red : C.green }}>{fmt(r.closing)} so'm</b></div>
+            </div>
+          )}
+          <Btn full onClick={openAkt} disabled={!client}>📄 Akt sverkini ochish (chop etish / PDF)</Btn>
+          <p style={{ color: C.textMuted, fontSize: 11, margin: "8px 0 0" }}>Ochilgan oynada «Chop etish» bosib, printerdan «PDF sifatida saqlash»ni tanlasangiz PDF bo'ladi.</p>
+        </Card>
+      )}
+
+      <Card style={{ marginTop: 18, maxWidth: 520, background: "#F8FAFC" }}>
+        <p style={{ margin: "0 0 8px", fontWeight: 800, fontSize: 14, color: C.text }}>Onlayn to'lov</p>
+        {[["💳", "Onlayn to'lov (Click / Payme)"], ["🔁", "Avtomatik yechib olish"]].map(([ic, t]) => (
+          <div key={t} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0", borderTop: `1px solid ${C.border}`, opacity: 0.75 }}>
+            <span style={{ fontSize: 13, color: C.textSub, fontWeight: 700 }}>{ic} {t}</span>
+            <span style={{ background: C.yellowBg, color: "#92400e", fontSize: 11, fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>🔜 tez orada</span>
+          </div>
+        ))}
+      </Card>
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(() => { try { const u = localStorage.getItem("msmuz_user"); return u ? JSON.parse(u) : null; } catch { return null; } });
   const [active, setActive] = useState("dashboard");
@@ -6296,6 +6660,7 @@ export default function App() {
   const [ownerMsgs, setOwnerMsgs] = useState([]);
   const [showDesktopMsgs, setShowDesktopMsgs] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  const [deliverKey, setDeliverKey] = useState(null);
   // Bildirishnoma paneli: foydalanuvchi istalgan joyni bossa yopiladi
   useEffect(() => {
     if (!showDesktopMsgs) return;
@@ -6456,9 +6821,15 @@ export default function App() {
       }
     }
     set(ref(db, `orders/${key}`), null);
+    set(ref(db, `deliveries/${key}`), null);
   };
-  const handleDeliverOrder = async (key) => {
-    await update(ref(db, `orders/${key}`), { status: "delivered" });
+  const doDeliverOrder = async (key, proof) => {
+    if (proof) {
+      await set(ref(db, `deliveries/${key}`), proof);
+      await update(ref(db, `orders/${key}`), { status: "delivered", hasProof: true, deliveredAt: proof.time, deliveryGps: proof.gps || null });
+    } else {
+      await update(ref(db, `orders/${key}`), { status: "delivered" });
+    }
     const order = orders.find(o => o._key === key);
     if (!order) return;
     let items = [];
@@ -6485,6 +6856,7 @@ export default function App() {
       }
     }
   };
+  const handleDeliverOrder = (key) => setDeliverKey(key);
   const handleMarkInvoicePrinted = (key) => update(ref(db, `orders/${key}`), { invoicePrinted: true });
 
   const handleProfileUpdate = (u) => { try { localStorage.setItem("msmuz_user", JSON.stringify(u)); } catch {} setUser(u); };
@@ -6513,6 +6885,8 @@ export default function App() {
       case "calendar": return <CalendarPage orders={orders} />;
       case "returns": return <ReturnsPage user={user} orders={orders} clients={clients} products={products} />;
       case "expenses": return <ExpensesPage user={user} orders={orders} />;
+      case "tasks": return <TasksPage user={user} />;
+      case "debt_due": return <DebtDuePage orders={orders} clients={clients} />;
       case "workers_admin": return <WorkersAdminPage orders={orders} debts={appDebts} />;
       case "xarajat": return <XarajatPage user={user} isAdmin={user.role==="admin"||user.role==="super_admin"} />;
       case "settings": return <SettingsPage />;
@@ -6524,6 +6898,8 @@ export default function App() {
     }
   };
 
+  const deliverOrder = deliverKey ? orders.find(o => o._key === deliverKey) : null;
+  const deliverEl = deliverOrder ? <DeliverModal order={deliverOrder} onCancel={() => setDeliverKey(null)} onConfirm={async (proof) => { await doDeliverOrder(deliverKey, proof); setDeliverKey(null); msmToast("Yetkazish tasdiqlandi", "ok"); }} /> : null;
   const profileModal = showProfile ? <ProfileModal user={user} onClose={() => setShowProfile(false)} onUserUpdate={handleProfileUpdate} /> : null;
 
   if (isMobile) return (
@@ -6544,6 +6920,7 @@ export default function App() {
               setUser(null);
             }} />
       {profileModal}
+      {deliverEl}
       <DarkTextFix active={dark} />
       <ScrollButtons mobile />
     </div>
@@ -6600,6 +6977,7 @@ export default function App() {
         <div style={{ flex: 1, overflowY: "auto", padding: 20 }}><AccessRequestBanner user={user} hide={active === "devices"} onOpen={() => setActive("devices")} /><PageTransition pageKey={active}>{renderPage()}</PageTransition></div>
       </div>
       {profileModal}
+      {deliverEl}
       <DarkTextFix active={dark} />
       <ScrollButtons />
     </div>
