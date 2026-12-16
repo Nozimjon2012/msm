@@ -81,7 +81,12 @@ async function loadCatalog(chat) {
   let client = null, items = [], source = "sklad";
   if (chat.clientKey) {
     client = await dbGet(`clients/${chat.clientKey}`);
-    if (client && client.products) { items = Object.entries(client.products).map(([k, v]) => ({ ...v, _key: k })); source = "client"; }
+    if (client && client.products) {
+      items = Object.entries(client.products).map(([k, v]) => ({ ...v, _key: k })); source = "client";
+      // Skladda bor, lekin do'kon ro'yxatida yo'q mahsulotlar ham chiqsin (umumiy narx bilan)
+      const have = new Set(items.map(p => norm(p.name)));
+      for (const sk of skladList) if (sk.name && Number(sk.price) > 0 && !have.has(norm(sk.name))) items.push({ ...sk, _key: "s_" + sk._key, _fromSklad: true });
+    }
   }
   if (!items.length) { items = skladList.filter(p => Number(p.price) > 0); source = "sklad"; }
   const skladByName = {};
@@ -92,13 +97,14 @@ async function loadCatalog(chat) {
     // Mavjudlik: ombor (sklad) qoldig'i. Do'kon mahsulotining o'z "stock"i ko'pincha 0 bo'ladi (ilova uni 0 bilan yaratadi), shuning uchun cheklov sifatida ishlatilmaydi.
     const own = p.stock != null ? Number(p.stock) : (p.qty != null ? Number(p.qty) : null);
     const sk = skladByName[norm(p.name)];
+    const src = p._fromSklad ? "sklad" : source;
     let stock;
     if (sk) stock = sk.stock != null ? Number(sk.stock) : (sk.qty != null ? Number(sk.qty) : null);
-    else stock = (source === "client" && !(own > 0)) ? null : own;
+    else stock = (src === "client" && !(own > 0)) ? null : own;
     return {
       ownStock: own,
       key: p._key, name: p.name, unit: p.unit === "quti" ? "blok" : (p.unit || "dona"),
-      price: Number(custom || p.price || 0), stock, img: imgOf(p), costPrice: Number(p.costPrice) || 0, weight: Number(p.weight) || 0, source,
+      price: Number(custom || p.price || 0), stock, img: imgOf(p), costPrice: Number(p.costPrice) || 0, weight: Number(p.weight) || 0, source: src,
     };
   }).sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -406,4 +412,4 @@ export default async function handler(req, res) {
 }
 
 // notify.js va cron.js uchun umumiy yordamchilar
-export { dbGet, dbPatch, say, fmt, env };
+export { dbGet, dbPatch, say, fmt, env, loadCatalog };

@@ -876,6 +876,58 @@ async function fetchIpGeo() {
   return null;
 }
 // Aniq joylashuv: bir necha soniya kuzatib, eng aniq o'lchovni oladi (telefonda GPS ~5-20 m)
+const EXACT_MAX_ACC = 100; // metr: shundan yomon aniqlikdagi joylashuvga manzil ko'rsatilmaydi
+const _addrCache = {};
+async function reverseAddress(lat, lng) {
+  const k = `${lat.toFixed(5)},${lng.toFixed(5)}`;
+  if (_addrCache[k]) return _addrCache[k];
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 10000);
+  try {
+    const resp = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=18&accept-language=uz,ru,en&lat=${lat}&lon=${lng}`, { signal: c.signal });
+    if (!resp.ok) throw new Error("http");
+    const j = await resp.json();
+    const ad = j.address || {};
+    const street = [ad.road || ad.pedestrian || ad.footway || ad.residential, ad.house_number].filter(Boolean).join(" ");
+    const parts = [street, ad.neighbourhood || ad.suburb || ad.quarter || ad.hamlet, ad.city_district || ad.county, ad.city || ad.town || ad.village, ad.state, ad.country].filter(Boolean);
+    const out = { text: parts.length ? parts.join(", ") : (j.display_name || ""), hasHouse: !!ad.house_number };
+    if (out.text) _addrCache[k] = out;
+    return out;
+  } finally { clearTimeout(t); }
+}
+function ExactLocation({ lat, lng, acc, compact }) {
+  const a = Number(acc) || 0;
+  const exact = typeof lat === "number" && typeof lng === "number" && a > 0 && a <= EXACT_MAX_ACC;
+  const [st, setSt] = useState({ loading: true });
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    if (!exact) return;
+    let alive = true;
+    setSt({ loading: true });
+    reverseAddress(lat, lng).then(r => { if (alive) setSt(r.text ? r : { err: "Manzil topilmadi" }); }).catch(() => { if (alive) setSt({ err: "Manzilni aniqlab bo'lmadi. Internetni tekshiring" }); });
+    return () => { alive = false; };
+  }, [lat, lng, exact, tries]);
+  if (!exact) {
+    return <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>📍 Aniq joylashuv olinmadi{a ? ` (GPS aniqligi ±${a >= 1000 ? Math.round(a / 1000) + " km" : a + " m"})` : ""}. Taxminiy manzil ko'rsatilmaydi.</p>;
+  }
+  const d = 0.0015;
+  const src = `https://www.openstreetmap.org/export/embed.html?bbox=${lng - d * 1.6}%2C${lat - d}%2C${lng + d * 1.6}%2C${lat + d}&layer=mapnik&marker=${lat}%2C${lng}`;
+  return (
+    <div style={{ marginTop: 8 }}>
+      <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 800, color: a <= 30 ? C.green : C.orange }}>📍 {a <= 30 ? "Aniq joylashuv" : "Yaxshi aniqlikdagi joylashuv"} (±{a} m)</p>
+      <iframe title={"map-" + lat + "-" + lng} src={src} loading="lazy" style={{ width: "100%", height: compact ? 150 : 190, border: `1px solid ${C.border}`, borderRadius: 10 }} />
+      <p style={{ margin: "6px 0 0", fontSize: 11, color: C.textSub }}>Koordinata: {lat.toFixed(6)}, {lng.toFixed(6)}</p>
+      {st.loading && <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textSub }}>🏠 Manzil aniqlanmoqda...</p>}
+      {st.text && (
+        <p style={{ margin: "6px 0 0", padding: "8px 12px", borderRadius: 8, background: C.blueBg, color: "#1D4ED8", fontSize: 13, fontWeight: 700 }}>🏠 {st.text}
+          {!st.hasHouse && <span style={{ display: "block", marginTop: 2, fontSize: 11, fontWeight: 600, color: C.textSub }}>Uy raqami xaritada topilmadi, aniq nuqta uchun koordinatadan foydalaning</span>}
+        </p>
+      )}
+      {st.err && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>{st.err} <button onClick={() => setTries(tries + 1)} style={{ background: "transparent", border: "none", color: C.primary, fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>Qayta urinish</button></p>}
+      <a href={`https://www.google.com/maps/search/?api=1&query=${lat},${lng}`} target="_blank" rel="noreferrer" style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: C.primary }}>Google Maps'da ochish ↗</a>
+    </div>
+  );
+}
 function getExactGeo() {
   return new Promise((resolve) => {
     try {
@@ -888,15 +940,15 @@ function getExactGeo() {
         if (tm) clearTimeout(tm);
         resolve(best);
       };
-      tm = setTimeout(finish, 12000);
+      tm = setTimeout(finish, 20000);
       wid = navigator.geolocation.watchPosition(
         (p) => {
           const acc = Math.round(p.coords.accuracy || 0);
           if (!best || acc < best.acc) best = { lat: p.coords.latitude, lng: p.coords.longitude, acc };
-          if (acc && acc <= 25) finish();
+          if (acc && acc <= 15) finish();
         },
         () => finish(),
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 25000 }
       );
     } catch { resolve(null); }
   });
@@ -1096,7 +1148,6 @@ function ResetRequestsPage({ user }) {
   const [tempBox, setTempBox] = useState(null); // { name, pass }
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState("");
-  const [addr, setAddr] = useState({});   // { so'rovKaliti: { loading, text, err } } — koordinatadan aniqlangan manzil
   const allowed = !!user && isEga(user.role);
 
   useEffect(() => {
@@ -1161,52 +1212,10 @@ function ResetRequestsPage({ user }) {
     try { await set(ref(db, `blockedDevices/${r.deviceId}`), null); logActivity("unblock", by, r.deviceId); } catch { alert("Xatolik, qayta urinib ko'ring"); }
   };
 
-  const lookupAddr = async (r, lat, lng) => {
-    setAddr(a => ({ ...a, [r._key]: { loading: true } }));
-    try {
-      const c = new AbortController();
-      const t = setTimeout(() => c.abort(), 9000);
-      const resp = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=18&accept-language=uz,ru,en&lat=${lat}&lon=${lng}`, { signal: c.signal });
-      clearTimeout(t);
-      if (!resp.ok) throw new Error("http");
-      const j = await resp.json();
-      const ad = j.address || {};
-      const street = [ad.road || ad.pedestrian || ad.footway, ad.house_number].filter(Boolean).join(" ");
-      const parts = [street, ad.neighbourhood || ad.suburb || ad.quarter, ad.city_district || ad.county, ad.city || ad.town || ad.village, ad.state, ad.country].filter(Boolean);
-      const text = parts.length ? parts.join(", ") : (j.display_name || "");
-      setAddr(a => ({ ...a, [r._key]: text ? { text } : { err: "Manzil topilmadi" } }));
-    } catch {
-      setAddr(a => ({ ...a, [r._key]: { err: "Manzilni aniqlab bo'lmadi. Internetni tekshiring" } }));
-    }
-  };
   const mapBox = (r) => {
     const g = r.geo && typeof r.geo.lat === "number" ? r.geo : null;
-    const ipOk = typeof r.ipLat === "number" && typeof r.ipLng === "number";
-    if (!g && !ipOk) return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textMuted }}>Joylashuv ma'lumoti yo'q</p>;
-    const acc = g ? (g.acc || 0) : 0;
-    const lat = g ? g.lat : r.ipLat, lng = g ? g.lng : r.ipLng;
-    let label, color;
-    if (g && acc > 0 && acc <= 150) { label = `📍 Aniq joylashuv (±${acc} m)`; color = C.green; }
-    else if (g && acc <= 5000) { label = `📍 Taxminiy joylashuv (±${acc} m)`; color = C.orange; }
-    else if (g) { label = `📍 Juda taxminiy joylashuv (±${acc >= 1000 ? Math.round(acc / 1000) + " km" : acc + " m"}). Qurilmada GPS yo'q, joy Wi-Fi yoki IP orqali aniqlangan`; color = C.red; }
-    else { label = "📍 IP bo'yicha taxminiy joy (shahar darajasida)"; color = C.orange; }
-    const d = g ? Math.min(1.2, Math.max(0.003, (acc || 30) / 111000 * 1.5)) : 0.12;
-    const src = `https://www.openstreetmap.org/export/embed.html?bbox=${lng - d * 1.6}%2C${lat - d}%2C${lng + d * 1.6}%2C${lat + d}&layer=mapnik&marker=${lat}%2C${lng}`;
-    return (
-      <div style={{ marginTop: 8 }}>
-        <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 800, color }}>{label}</p>
-        <iframe title={"map-" + r._key} src={src} loading="lazy" style={{ width: "100%", height: 190, border: `1px solid ${C.border}`, borderRadius: 10 }} />
-        <p style={{ margin: "6px 0 0", fontSize: 11, color: C.textSub }}>Koordinata: {lat.toFixed(5)}, {lng.toFixed(5)}</p>
-        {addr[r._key] && addr[r._key].text && (
-          <p style={{ margin: "8px 0 0", padding: "8px 12px", borderRadius: 8, background: C.blueBg, color: "#1D4ED8", fontSize: 13, fontWeight: 700 }}>🏠 {addr[r._key].text}<span style={{ display: "block", marginTop: 2, fontSize: 11, fontWeight: 600, color: C.textSub }}>Manzil xarita ma'lumotidan olinadi, uy raqami bo'lmasligi mumkin.</span></p>
-        )}
-        {addr[r._key] && addr[r._key].err && <p style={{ margin: "6px 0 0", fontSize: 12, fontWeight: 700, color: C.red }}>{addr[r._key].err}</p>}
-        {!(addr[r._key] && addr[r._key].text) && (
-          <div style={{ marginTop: 6 }}><Btn small ghost onClick={() => lookupAddr(r, lat, lng)} disabled={!!(addr[r._key] && addr[r._key].loading)}>{addr[r._key] && addr[r._key].loading ? "Aniqlanmoqda..." : "🏠 Manzilni aniqlash"}</Btn></div>
-        )}
-        <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noreferrer" style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: C.primary }}>Google Maps'da ochish ↗</a>
-      </div>
-    );
+    if (!g) return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textMuted }}>Aniq joylashuv ma'lumoti yo'q (qurilmada joylashuv ruxsati berilmagan)</p>;
+    return <ExactLocation lat={g.lat} lng={g.lng} acc={g.acc} />;
   };
 
   return (
@@ -2967,9 +2976,13 @@ function CreateOrderPage({ user, products, setActive, clients, skladProds = [] }
     : [];
   // Barcha do'kon mahsulotlari
   const allClientsProds = clients.flatMap(c => c.products ? Object.entries(c.products).map(([k,v])=>({...v,_key:k,clientKey:c._key})) : []);
-  const displayProductsRaw = liveClient 
+  const displayProductsBase = liveClient 
     ? (shopProducts.length > 0 ? shopProducts : products)
     : (products.length > 0 ? products : allClientsProds);
+  // Skladda bor (narxi bilan), lekin ro'yxatda yo'q mahsulotlar ham chiqsin
+  const baseNames = new Set(displayProductsBase.map(p => (p.name || "").trim().toLowerCase()));
+  const skladExtra = (skladProds || []).filter(s => s.name && Number(s.price) > 0 && !baseNames.has((s.name || "").trim().toLowerCase())).map(s => ({ ...s, _key: "s_" + s._key, _fromSklad: true }));
+  const displayProductsRaw = displayProductsBase.concat(skladExtra);
   // Tuzatish: bir xil mahsulot bir necha marta chiqmasin (do'konlar bo'yicha yig'ilganda yoki aynan takrorlangan yozuvlar)
   const displayProducts = (() => {
     const seen = new Set();
@@ -6416,11 +6429,12 @@ function DeliverModal({ order, onCancel, onConfirm }) {
     try { setPhoto(await compressImage(f, 720, 0.6)); } catch { msmToast("Rasmni o'qib bo'lmadi. Qaytadan oling yoki galereyadan tanlang", "error"); }
     setBusy(false);
   };
+  const regps = () => { setGps(undefined); getExactGeo().then(g => setGps(g || null)); };
   const ready = !!photo && !!sign && !saving;
   const go = async () => {
     if (!ready) return;
     setSaving(true);
-    try { await onConfirm({ photo, signature: sign, time: new Date().toISOString(), ts: Date.now(), gps: gps || null }); }
+    try { await onConfirm({ photo, signature: sign, time: new Date().toISOString(), ts: Date.now(), gps: (gps && gps.acc > 0 && gps.acc <= EXACT_MAX_ACC) ? gps : null }); }
     catch { msmToast("Saqlashda xatolik. Qaytadan urinib ko'ring", "error"); setSaving(false); }
   };
   return (
@@ -6454,7 +6468,7 @@ function DeliverModal({ order, onCancel, onConfirm }) {
 
         <div style={{ background: "#F0F7FF", borderRadius: 10, padding: "10px 12px", margin: "8px 0 14px", fontSize: 12, color: C.textSub }}>
           <div>🕒 Vaqt: <b style={{ color: C.text }}>{fmtDateTime(new Date().toISOString())}</b> (tasdiqlanganda yoziladi)</div>
-          <div style={{ marginTop: 4 }}>📍 GPS: {gps === undefined ? <b style={{ color: C.orange }}>aniqlanmoqda...</b> : gps ? <b style={{ color: C.green }}>aniqlandi (±{gps.acc} m)</b> : <b style={{ color: C.red }}>aniqlanmadi (joylashuvga ruxsat bering)</b>}</div>
+          <div style={{ marginTop: 4 }}><button onClick={regps} style={{ float: "right", background: "transparent", border: "none", color: C.primary, fontWeight: 800, fontSize: 12, cursor: "pointer", fontFamily: "inherit" }}>🔄 Qayta aniqlash</button>📍 GPS: {gps === undefined ? <b style={{ color: C.orange }}>aniqlanmoqda...</b> : gps ? (gps.acc > EXACT_MAX_ACC ? <b style={{ color: C.red }}>aniq emas (±{gps.acc} m). Ochiq joyda qayta aniqlang</b> : <b style={{ color: C.green }}>aniqlandi (±{gps.acc} m)</b>) : <b style={{ color: C.red }}>aniqlanmadi (joylashuvga ruxsat bering)</b>}</div>
         </div>
 
         <div style={{ display: "flex", gap: 8 }}>
@@ -6501,7 +6515,7 @@ function DeliveryProofView({ order, defaultOpen }) {
                 {data.signature && <img src={data.signature} alt="Imzo" onClick={() => setZoom({ src: data.signature, name: "Imzo" })} style={{ width: 110, height: 80, objectFit: "contain", background: "#fff", border: `1px solid ${C.border}`, borderRadius: 8, cursor: "pointer" }} />}
               </div>
               <p style={{ margin: "6px 0 0", fontSize: 12, color: C.textSub }}>🕒 {data.time ? fmtDateTime(data.time) : "—"}</p>
-              {data.gps ? <a href={`https://www.google.com/maps?q=${data.gps.lat},${data.gps.lng}`} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: C.primary, fontWeight: 700 }}>📍 Xaritada ko'rish (±{data.gps.acc} m)</a> : <p style={{ margin: 0, fontSize: 12, color: C.textMuted }}>📍 GPS yozilmagan</p>}
+              {data.gps ? <ExactLocation lat={data.gps.lat} lng={data.gps.lng} acc={data.gps.acc} compact /> : <p style={{ margin: 0, fontSize: 12, color: C.textMuted }}>📍 Aniq GPS yozilmagan</p>}
             </>
           )}
         </div>
