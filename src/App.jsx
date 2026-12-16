@@ -2301,7 +2301,7 @@ function ProductImageEditButton({ path, img, name }) {
 }
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────
-const MORE_IDS = ["search", "calendar", "settings", "devices"];
+const MORE_IDS = ["search", "calendar", "settings", "devices", "deliveries"];
 function splitMenu(items) {
   const more = items.filter(i => MORE_IDS.includes(i.id));
   if (more.length < 2) return { main: items, more: [] };
@@ -6321,6 +6321,7 @@ function getMenuBase(role) {
     { id: "reports", label: "Hisobot", icon: "📊" },
     { id: "workers_admin", label: "Ishchilar", icon: "👷" },
     { id: "tasks", label: "Vazifalar", icon: "✅" },
+    { id: "deliveries", label: "Yetkazishlar", icon: "🚚" },
     { id: "debt_due", label: "Qarz va akt", icon: "⏰" },
     { id: "devices", label: "Qurilmalar", icon: "📱" },
     { id: "calendar", label: "Kalendar", icon: "📅" },
@@ -6395,18 +6396,22 @@ function SignaturePad({ onChange }) {
 
 function DeliverModal({ order, onCancel, onConfirm }) {
   const camRef = useRef(null);
+  const galRef = useRef(null);
   const [photo, setPhoto] = useState(null);
   const [sign, setSign] = useState(null);
   const [gps, setGps] = useState(undefined);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  useEffect(() => { try { const d = JSON.parse(localStorage.getItem("msmuz_deliver_draft") || "null"); if (d && d.key === order._key && d.photo) setPhoto(d.photo); } catch {} }, []);
+  useEffect(() => { try { if (photo) localStorage.setItem("msmuz_deliver_draft", JSON.stringify({ key: order._key, photo })); } catch {} }, [photo]);
   useEffect(() => { let alive = true; getExactGeo().then(g => { if (alive) setGps(g || null); }); return () => { alive = false; }; }, []);
   const pick = async (e) => {
     const f = e.target.files && e.target.files[0];
     e.target.value = "";
     if (!f) return;
+    if (!/^image\//.test(f.type || "image/")) { msmToast("Faqat rasm fayli tanlang", "error"); return; }
     setBusy(true);
-    try { setPhoto(await compressImage(f, 720, 0.6)); } catch { msmToast("Rasmni o'qib bo'lmadi. Qaytadan oling", "error"); }
+    try { setPhoto(await compressImage(f, 720, 0.6)); } catch { msmToast("Rasmni o'qib bo'lmadi. Qaytadan oling yoki galereyadan tanlang", "error"); }
     setBusy(false);
   };
   const ready = !!photo && !!sign && !saving;
@@ -6417,24 +6422,30 @@ function DeliverModal({ order, onCancel, onConfirm }) {
     catch { msmToast("Saqlashda xatolik. Qaytadan urinib ko'ring", "error"); setSaving(false); }
   };
   return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }}>
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", zIndex: 10001, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }}>
       <div style={{ background: "#fff", borderRadius: 16, padding: 20, width: "100%", maxWidth: 440, maxHeight: "94vh", overflowY: "auto" }}>
         <h3 style={{ color: C.text, fontWeight: 900, fontSize: 17, margin: "0 0 2px" }}>✅ Yetkazishni tasdiqlash</h3>
         <p style={{ color: C.textSub, fontSize: 13, margin: "0 0 14px" }}>{order.id} · {order.customer}</p>
 
         <label style={{ ...NB_LABEL }}>1. Yetkazilgan tovar rasmi *</label>
         <input ref={camRef} type="file" accept="image/*" capture="environment" onChange={pick} style={{ display: "none" }} />
+        <input ref={galRef} type="file" accept="image/*" onChange={pick} style={{ display: "none" }} />
         {photo ? (
           <div style={{ marginBottom: 14 }}>
             <img src={photo} alt="Yetkazish" style={{ width: "100%", maxHeight: 220, objectFit: "cover", borderRadius: 12, display: "block" }} />
             <button onClick={() => camRef.current && camRef.current.click()} style={{ background: "transparent", border: "none", color: C.primary, fontWeight: 700, fontSize: 12, cursor: "pointer", marginTop: 6, fontFamily: "inherit" }}>🔄 Qayta olish</button>
           </div>
         ) : (
-          <div onClick={() => !busy && camRef.current && camRef.current.click()} style={{ border: `2px dashed ${C.primary}`, borderRadius: 12, padding: 22, textAlign: "center", cursor: "pointer", background: "#F8FAFF", marginBottom: 14 }}>
+          <div style={{ border: `2px dashed ${C.primary}`, borderRadius: 12, padding: 22, textAlign: "center", background: "#F8FAFF", marginBottom: 8 }}>
             <div style={{ fontSize: 34 }}>{busy ? "⏳" : "📷"}</div>
-            <p style={{ margin: 0, color: C.textSub, fontSize: 13 }}>{busy ? "Rasm tayyorlanmoqda..." : "Rasmga olish uchun bosing"}</p>
+            <p style={{ margin: 0, color: C.textSub, fontSize: 13 }}>{busy ? "Rasm tayyorlanmoqda..." : "Rasm hali tanlanmagan"}</p>
           </div>
         )}
+
+        <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+          <Btn small ghost onClick={() => camRef.current && camRef.current.click()} disabled={busy}>📷 Rasmga olish</Btn>
+          <Btn small ghost onClick={() => galRef.current && galRef.current.click()} disabled={busy}>🖼 Galereyadan</Btn>
+        </div>
 
         <label style={{ ...NB_LABEL }}>2. Qabul qiluvchi imzosi *</label>
         <SignaturePad onChange={setSign} />
@@ -6454,25 +6465,29 @@ function DeliverModal({ order, onCancel, onConfirm }) {
   );
 }
 
-function DeliveryProofView({ order }) {
+function DeliveryProofView({ order, defaultOpen }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [zoom, setZoom] = useState(null);
+  const fetchProof = async () => {
+    setLoading(true);
+    try { const s = await get(ref(db, `deliveries/${order._key}`)); setData(s.val() || {}); } catch { setData({}); }
+    setLoading(false);
+  };
+  useEffect(() => { if (defaultOpen && order.hasProof) { setOpen(true); fetchProof(); } }, []);
   if (order.deliveredBy === "shop") return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.green, fontWeight: 700 }}>🏪 Do'kon Telegram orqali qabul qilganini tasdiqladi{order.deliveredAt ? " · " + fmtDateTime(order.deliveredAt) : ""}</p>;
   if (!order.hasProof) return null;
   const load = async () => {
     if (open) { setOpen(false); return; }
     setOpen(true);
     if (data) return;
-    setLoading(true);
-    try { const s = await get(ref(db, `deliveries/${order._key}`)); setData(s.val() || {}); } catch { setData({}); }
-    setLoading(false);
+    await fetchProof();
   };
   return (
     <div style={{ marginTop: 6 }}>
       {zoom && <ImageModal src={zoom.src} name={zoom.name} onClose={() => setZoom(null)} />}
-      <button onClick={load} style={{ background: C.greenBg, color: C.green, border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>📸 Yetkazish tasdig'i {open ? "▲" : "▼"}</button>
+      <button onClick={load} style={{ background: C.greenBg, color: C.green, border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>📸 Yetkazish rasmi va imzo {open ? "▲" : "▼"}</button>
       {open && (
         <div style={{ background: "#F8FAFF", borderRadius: 10, padding: 10, marginTop: 6 }}>
           {loading && <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>Yuklanmoqda...</p>}
@@ -6488,6 +6503,31 @@ function DeliveryProofView({ order }) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function DeliveriesPage({ orders }) {
+  const [shown, setShown] = useState(10);
+  const list = (orders || []).filter(o => o.status === "delivered" && (o.hasProof || o.deliveredBy === "shop"))
+    .sort((a, b) => String(b.deliveredAt || "").localeCompare(String(a.deliveredAt || "")) || (b.createdAt || 0) - (a.createdAt || 0));
+  return (
+    <div>
+      <h1 style={{ fontSize: 22, fontWeight: 900, color: C.text, margin: "0 0 14px" }}>Yetkazish tasdiqlari 🚚 <span style={{ fontSize: 13, color: C.textSub, fontWeight: 700 }}>({list.length} ta)</span></h1>
+      {!list.length && <div style={{ textAlign: "center", padding: 60, color: C.textMuted }}><div style={{ fontSize: 48, marginBottom: 10 }}>📭</div><p style={{ margin: 0 }}>Hali tasdiqlangan yetkazish yo'q</p></div>}
+      {list.slice(0, shown).map(o => (
+        <Card key={o._key} style={{ marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div>
+              <p style={{ margin: "0 0 2px", fontWeight: 800, fontSize: 15, color: C.text }}>{o.customer}</p>
+              <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>{o.id}{o.agent ? " · 👤 " + o.agent : ""}{o.deliveredAt ? " · 🕒 " + fmtDateTime(o.deliveredAt) : ""}</p>
+            </div>
+            <p style={{ margin: 0, fontWeight: 900, fontSize: 15, color: C.primary }}>{fmt(o.total)} so'm</p>
+          </div>
+          <DeliveryProofView order={o} defaultOpen />
+        </Card>
+      ))}
+      {list.length > shown && <Btn full ghost onClick={() => setShown(shown + 10)}>Yana 10 ta ko'rsatish</Btn>}
     </div>
   );
 }
@@ -6739,7 +6779,7 @@ export default function App() {
   const [ownerMsgs, setOwnerMsgs] = useState([]);
   const [showDesktopMsgs, setShowDesktopMsgs] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
-  const [deliverKey, setDeliverKey] = useState(null);
+  const [deliverKey, setDeliverKey] = useState(() => { try { return localStorage.getItem("msmuz_deliver_key") || null; } catch { return null; } });
   useEffect(() => {
     if (!user || !["owner", "super_admin", "admin"].includes(user.role)) return;
     get(ref(db, "sessions")).then(sn => {
@@ -6945,7 +6985,8 @@ export default function App() {
       }
     }
   };
-  const handleDeliverOrder = (key) => setDeliverKey(key);
+  const handleDeliverOrder = (key) => { try { localStorage.setItem("msmuz_deliver_key", key); } catch {} setDeliverKey(key); };
+  const closeDeliver = () => { try { localStorage.removeItem("msmuz_deliver_key"); localStorage.removeItem("msmuz_deliver_draft"); } catch {} setDeliverKey(null); };
   const handleMarkInvoicePrinted = (key) => update(ref(db, `orders/${key}`), { invoicePrinted: true });
 
   const handleProfileUpdate = (u) => { try { localStorage.setItem("msmuz_user", JSON.stringify(u)); } catch {} setUser(u); };
@@ -6975,6 +7016,7 @@ export default function App() {
       case "returns": return <ReturnsPage user={user} orders={orders} clients={clients} products={products} />;
       case "expenses": return <ExpensesPage user={user} orders={orders} />;
       case "tasks": return <TasksPage user={user} />;
+      case "deliveries": return <DeliveriesPage orders={orders} />;
       case "debt_due": return <DebtDuePage orders={orders} clients={clients} />;
       case "workers_admin": return <WorkersAdminPage orders={orders} debts={appDebts} />;
       case "xarajat": return <XarajatPage user={user} isAdmin={user.role==="admin"||user.role==="super_admin"} />;
@@ -6987,8 +7029,8 @@ export default function App() {
     }
   };
 
-  const deliverOrder = deliverKey ? orders.find(o => o._key === deliverKey) : null;
-  const deliverEl = deliverOrder ? <DeliverModal order={deliverOrder} onCancel={() => setDeliverKey(null)} onConfirm={async (proof) => { await doDeliverOrder(deliverKey, proof); setDeliverKey(null); msmToast("Yetkazish tasdiqlandi", "ok"); }} /> : null;
+  const deliverOrder = deliverKey ? orders.find(o => o._key === deliverKey && o.status !== "delivered") : null;
+  const deliverEl = deliverOrder ? <DeliverModal order={deliverOrder} onCancel={closeDeliver} onConfirm={async (proof) => { await doDeliverOrder(deliverKey, proof); closeDeliver(); msmToast("Yetkazish tasdiqlandi", "ok"); }} /> : null;
   const profileModal = showProfile ? <ProfileModal user={user} onClose={() => setShowProfile(false)} onUserUpdate={handleProfileUpdate} /> : null;
 
   if (isMobile) return (
