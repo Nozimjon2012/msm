@@ -842,6 +842,25 @@ function geoUrls() {
   list.push("https://msm-uz.vercel.app/api/geo", "https://msm-black.vercel.app/api/geo", GEO_URL);
   return [...new Set(list)];
 }
+// Hamkorga Telegram xabari (qabul qilindi / yetkazildi): faqat buyurtma kaliti yuboriladi, matnni server o'zi tuzadi
+function notifyOrder(orderKey) {
+  try {
+    const list = [];
+    try { const o = location.origin; if (/^https?:/.test(o) && !/localhost|127\.0\.0\.1|192\.168\./.test(o)) list.push(o + "/api/notify"); } catch {}
+    list.push("https://msm-uz.vercel.app/api/notify");
+    (async () => {
+      for (const url of [...new Set(list)]) {
+        try {
+          const c = new AbortController();
+          const t = setTimeout(() => c.abort(), 8000);
+          const r = await fetch(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ orderKey }), signal: c.signal });
+          clearTimeout(t);
+          if (r.ok) return;
+        } catch {}
+      }
+    })();
+  } catch {}
+}
 async function fetchIpGeo() {
   for (const url of geoUrls()) {
     try {
@@ -1744,15 +1763,28 @@ function timeAgo(iso) {
   return fmtDateTime(iso);
 }
 function isOnline(iso) { const t = iso ? new Date(iso).getTime() : 0; return !!t && Date.now() - t < 150000; }
+function canManageRole(viewer, r) {
+  if (viewer === "owner") return true;
+  if (viewer === "super_admin") return r !== "owner";
+  return !["owner", "super_admin", "admin"].includes(r);
+}
 function markLoggedOut(u) {
   try {
     const did = getDeviceId();
-    if (u && u._key && did) update(ref(db, `sessions/${u._key}/${did}`), { loggedOut: true, lastSeen: new Date().toISOString() }).catch(() => {});
+    if (!(u && u._key && did)) return;
+    window.__msmOut = did;
+    const r = ref(db, `sessions/${u._key}/${did}`);
+    get(r).then(sn => {
+      const v = sn.val();
+      if (v && v.revoked) return; // ega chiqargan qurilma yozuvi qayta kirishni bloklash uchun qoladi
+      return set(r, null);
+    }).catch(() => {});
   } catch {}
 }
 async function registerSession(u) {
   const did = getDeviceId();
   if (!u || !u._key || !did) return;
+  window.__msmOut = null;
   const now = new Date().toISOString();
   const info = getDeviceInfo();
   try {
@@ -1797,7 +1829,7 @@ function useSessionGuard(user, setUser) {
             : "Siz chiqarib yuborildingiz. Qayta kirish uchun ega ruxsati kerak.");
           return;
         }
-        if (!v && !registered) { registered = true; registerSession(user); }
+        if (!v && !registered && window.__msmOut !== did) { registered = true; registerSession(user); }
       }, () => {});
     }
     if (user && user.migratedFrom) { try { set(ref(db, `staticMigrated/${user.migratedFrom}`), true).catch(() => {}); } catch {} }
@@ -1845,7 +1877,7 @@ function ManageDevices({ user }) {
   if (!allowed) return <Card><p style={{ margin: 0, textAlign: "center", fontWeight: 800, color: C.red }}>Faqat ega va admin uchun</p></Card>;
 
   const by = user.name || "ega";
-  const manageable = (r) => isEga(role) || !["owner", "super_admin", "admin"].includes(r);
+  const manageable = (r) => canManageRole(role, r);
   const visibleUsers = users.filter(u => manageable(u.role));
   const sessOf = (uk) => Object.entries(sessions[uk] || {}).map(([d, v]) => ({ ...v, deviceId: d })).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
   const selUser = users.find(u => u._key === sel);
@@ -2115,7 +2147,7 @@ function AccessRequestBanner({ user, onOpen, hide }) {
     if (!ok) return;
     const off = onValue(ref(db, "accessRequests"), s => {
       const d = s.val() || {};
-      setN(Object.values(d).filter(r => r && r.status === "pending" && (isEga(role) || !["owner", "super_admin", "admin"].includes(r.role))).length);
+      setN(Object.values(d).filter(r => r && r.status === "pending" && canManageRole(role, r.role)).length);
     }, () => {});
     return () => off();
   }, [ok, role]);
@@ -2269,7 +2301,17 @@ function ProductImageEditButton({ path, img, name }) {
 }
 
 // ─── SIDEBAR ──────────────────────────────────────────────────────────
+const MORE_IDS = ["search", "calendar", "settings", "devices"];
+function splitMenu(items) {
+  const more = items.filter(i => MORE_IDS.includes(i.id));
+  if (more.length < 2) return { main: items, more: [] };
+  return { main: items.filter(i => !MORE_IDS.includes(i.id)), more };
+}
 function Sidebar({ user, active, setActive, onLogout, menuItems, collapsed, setCollapsed }) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const sm = splitMenu(menuItems);
+  const moreActive = sm.more.some(i => i.id === active);
+  const showMore = moreOpen || moreActive;
   return (
     <div style={{ width: collapsed ? 60 : 220, flexShrink: 0, background: C.sidebar, height: "100vh", display: "flex", flexDirection: "column", transition: "width 0.2s", overflow: "hidden", position: "sticky", top: 0 }}>
       <div style={{ padding: "16px 12px", borderBottom: "1px solid #1E293B", display: "flex", alignItems: "center", gap: 10 }}>
@@ -2287,12 +2329,27 @@ function Sidebar({ user, active, setActive, onLogout, menuItems, collapsed, setC
         </div>
       </div>}
       <nav style={{ flex: 1, padding: "10px 8px", overflowY: "auto" }}>
-        {menuItems.map(item => (
+        {sm.main.map(item => (
           <div key={item.id} onClick={() => setActive(item.id)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px", borderRadius: 10, cursor: "pointer", marginBottom: 2, background: active === item.id ? C.primary + "33" : "transparent", color: active === item.id ? C.primaryLight : "#94A3B8", fontWeight: active === item.id ? 700 : 400, borderLeft: active === item.id ? `3px solid ${C.primary}` : "3px solid transparent", transition: "all 0.15s" }}>
             <span style={{ fontSize: 18, flexShrink: 0 }}>{item.icon}</span>
             {!collapsed && <span style={{ fontSize: 13 }}>{item.label}</span>}
           </div>
         ))}
+        {sm.more.length > 0 && (
+          <>
+            <div onClick={() => setMoreOpen(!showMore)} style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px", borderRadius: 10, cursor: "pointer", marginBottom: 2, color: moreActive ? C.primaryLight : "#94A3B8", borderLeft: "3px solid transparent" }}>
+              <span style={{ fontSize: 18, flexShrink: 0 }}>⋯</span>
+              {!collapsed && <span style={{ fontSize: 13, flex: 1 }}>Yana</span>}
+              {!collapsed && <span style={{ fontSize: 10 }}>{showMore ? "▲" : "▼"}</span>}
+            </div>
+            {showMore && sm.more.map(item => (
+              <div key={item.id} onClick={() => setActive(item.id)} style={{ display: "flex", alignItems: "center", gap: 10, padding: collapsed ? "10px" : "9px 10px 9px 22px", borderRadius: 10, cursor: "pointer", marginBottom: 2, background: active === item.id ? C.primary + "33" : "transparent", color: active === item.id ? C.primaryLight : "#94A3B8", fontWeight: active === item.id ? 700 : 400, borderLeft: active === item.id ? `3px solid ${C.primary}` : "3px solid transparent", transition: "all 0.15s" }}>
+                <span style={{ fontSize: 16, flexShrink: 0 }}>{item.icon}</span>
+                {!collapsed && <span style={{ fontSize: 13 }}>{item.label}</span>}
+              </div>
+            ))}
+          </>
+        )}
       </nav>
       <div style={{ padding: "10px 8px", borderTop: "1px solid #1E293B" }}>
         <div onClick={onLogout} style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 10px", borderRadius: 10, cursor: "pointer", color: C.red }}>
@@ -2305,16 +2362,37 @@ function Sidebar({ user, active, setActive, onLogout, menuItems, collapsed, setC
 }
 
 function MobileNav({ menuItems, active, setActive, onLogout }) {
-  const visibleItems = menuItems.slice(0, 5);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const sm = splitMenu(menuItems);
+  const moreActive = sm.more.some(i => i.id === active);
   return (
     <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: C.sidebar, borderTop: "1px solid #1E293B", zIndex: 100, paddingBottom: "env(safe-area-inset-bottom, 0px)" }}>
+      {moreOpen && sm.more.length > 0 && (
+        <>
+          <div onClick={() => setMoreOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 1 }} />
+          <div style={{ position: "absolute", right: 8, bottom: "calc(100% + 8px)", zIndex: 2, background: C.sidebar, border: "1px solid #1E293B", borderRadius: 14, padding: 6, minWidth: 190, boxShadow: "0 8px 24px rgba(0,0,0,0.35)" }}>
+            {sm.more.map(item => (
+              <div key={item.id} onClick={() => { setActive(item.id); setMoreOpen(false); }} style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", borderRadius: 10, cursor: "pointer", color: active === item.id ? C.primaryLight : "#CBD5E1", background: active === item.id ? C.primary + "33" : "transparent", fontWeight: active === item.id ? 800 : 600 }}>
+                <span style={{ fontSize: 20 }}>{item.icon}</span>
+                <span style={{ fontSize: 14 }}>{item.label}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
       <div style={{ display: "flex", alignItems: "center", overflowX: "auto", scrollbarWidth: "none" }}>
-        {menuItems.map(item => (
+        {sm.main.map(item => (
           <div key={item.id} onClick={() => setActive(item.id)} style={{ flex: "0 0 auto", minWidth: 60, display: "flex", flexDirection: "column", alignItems: "center", padding: "10px 8px 8px", cursor: "pointer", color: active === item.id ? C.primaryLight : "#64748B", borderTop: active === item.id ? `2px solid ${C.primary}` : "2px solid transparent" }}>
             <span style={{ fontSize: 20 }}>{item.icon}</span>
             <span style={{ fontSize: 9, fontWeight: 700, marginTop: 3, whiteSpace: "nowrap" }}>{(item.label||"").split(" ")[0]}</span>
           </div>
         ))}
+        {sm.more.length > 0 && (
+          <div onClick={() => setMoreOpen(!moreOpen)} style={{ flex: "0 0 auto", minWidth: 60, display: "flex", flexDirection: "column", alignItems: "center", padding: "10px 8px 8px", cursor: "pointer", color: moreActive || moreOpen ? C.primaryLight : "#64748B", borderTop: moreActive ? `2px solid ${C.primary}` : "2px solid transparent" }}>
+            <span style={{ fontSize: 20 }}>⋯</span>
+            <span style={{ fontSize: 9, fontWeight: 700, marginTop: 3 }}>Yana</span>
+          </div>
+        )}
         <div onClick={onLogout} style={{ flex: "0 0 auto", minWidth: 60, display: "flex", flexDirection: "column", alignItems: "center", padding: "10px 8px 8px", cursor: "pointer", color: C.red, borderTop: "2px solid transparent" }}>
           <span style={{ fontSize: 20 }}>🚪</span>
           <span style={{ fontSize: 9, fontWeight: 700, marginTop: 3 }}>Chiqish</span>
@@ -6661,6 +6739,15 @@ export default function App() {
   const [showDesktopMsgs, setShowDesktopMsgs] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
   const [deliverKey, setDeliverKey] = useState(null);
+  useEffect(() => {
+    if (!user || !["owner", "super_admin", "admin"].includes(user.role)) return;
+    get(ref(db, "sessions")).then(sn => {
+      const d = sn.val() || {};
+      const upd = {};
+      for (const [uk, devs] of Object.entries(d)) for (const [dk, v] of Object.entries(devs || {})) if (v && v.loggedOut === true && !v.revoked) upd[`${uk}/${dk}`] = null;
+      if (Object.keys(upd).length) update(ref(db, "sessions"), upd).catch(() => {});
+    }).catch(() => {});
+  }, [user && user._key]);
   // Bildirishnoma paneli: foydalanuvchi istalgan joyni bossa yopiladi
   useEffect(() => {
     if (!showDesktopMsgs) return;
@@ -6807,7 +6894,7 @@ export default function App() {
       });
     }, { onlyOnce: true });
   }, [user]);
-  const handleApproveOrder = (key) => update(ref(db, `orders/${key}`), { status: "processing", approved: true });
+  const handleApproveOrder = async (key) => { await update(ref(db, `orders/${key}`), { status: "processing", approved: true }); notifyOrder(key); };
   const handleDeleteOrder = async (key) => {
     const order = orders.find(o => o._key === key);
     if (order) {
@@ -6830,6 +6917,7 @@ export default function App() {
     } else {
       await update(ref(db, `orders/${key}`), { status: "delivered" });
     }
+    notifyOrder(key);
     const order = orders.find(o => o._key === key);
     if (!order) return;
     let items = [];
