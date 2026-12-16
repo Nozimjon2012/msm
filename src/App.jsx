@@ -1824,6 +1824,8 @@ function useSessionGuard(user, setUser) {
       offSess = onValue(ref(db, `sessions/${key}/${did}`), (snap) => {
         const v = snap.val();
         if (v && v.revoked) {
+          // O'zi chiqargan qurilma yozuvi qurilma chiqib bo'lgach o'chadi; ega chiqargani ruxsat so'rovi uchun yashirin qoladi
+          if (v.selfRevoked) { window.__msmOut = did; try { set(ref(db, `sessions/${key}/${did}`), null).catch(() => {}); } catch {} }
           logout(v.selfRevoked
             ? "Siz chiqarib yuborildingiz. Hisobingizga boshqa qurilmadan chiqarish buyrug'i berildi. Qayta kirish uchun telefon raqam va parolni kiriting."
             : "Siz chiqarib yuborildingiz. Qayta kirish uchun ega ruxsati kerak.");
@@ -1879,7 +1881,7 @@ function ManageDevices({ user }) {
   const by = user.name || "ega";
   const manageable = (r) => canManageRole(role, r);
   const visibleUsers = users.filter(u => manageable(u.role));
-  const sessOf = (uk) => Object.entries(sessions[uk] || {}).map(([d, v]) => ({ ...v, deviceId: d })).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
+  const sessOf = (uk) => Object.entries(sessions[uk] || {}).map(([d, v]) => ({ ...v, deviceId: d })).filter(s => !s.revoked).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
   const selUser = users.find(u => u._key === sel);
   const selSessions = sel ? sessOf(sel) : [];
   const pending = requests.filter(r => r.status === "pending" && manageable(r.role));
@@ -2047,7 +2049,7 @@ function MyDevices({ user }) {
   if (!key) return <Card><p style={{ margin: 0, fontSize: 13, color: C.textSub }}>Qurilmalarni ko'rish uchun tizimdan chiqib, qayta kiring.</p></Card>;
   const list = Object.entries(sess || {}).map(([d, v]) => ({ ...v, deviceId: d }));
   const mine = list.find(s => s.deviceId === myDid);
-  const others = list.filter(s => s.deviceId !== myDid).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
+  const others = list.filter(s => s.deviceId !== myDid && !s.revoked).sort((a, b) => (b.lastSeen || b.loginAt || "").localeCompare(a.lastSeen || a.loginAt || ""));
   const loginMs = mine && mine.loginAt ? new Date(mine.loginAt).getTime() : 0;
   const unlockAt = loginMs ? loginMs + DEVICE_TRUST_MS : 0;
   const canManage = !!unlockAt && now >= unlockAt;
@@ -6476,6 +6478,7 @@ function DeliveryProofView({ order, defaultOpen }) {
     setLoading(false);
   };
   useEffect(() => { if (defaultOpen && order.hasProof) { setOpen(true); fetchProof(); } }, []);
+  if (order.proofHidden) return null;
   if (order.deliveredBy === "shop") return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.green, fontWeight: 700 }}>🏪 Do'kon Telegram orqali qabul qilganini tasdiqladi{order.deliveredAt ? " · " + fmtDateTime(order.deliveredAt) : ""}</p>;
   if (!order.hasProof) return null;
   const load = async () => {
@@ -6507,13 +6510,18 @@ function DeliveryProofView({ order, defaultOpen }) {
   );
 }
 
+async function removeProof(o) {
+  await set(ref(db, `deliveries/${o._key}`), null);
+  await update(ref(db, `orders/${o._key}`), { hasProof: null, proofHidden: true });
+}
 function DeliveriesPage({ orders }) {
   const [shown, setShown] = useState(10);
-  const list = (orders || []).filter(o => o.status === "delivered" && (o.hasProof || o.deliveredBy === "shop"))
+  const list = (orders || []).filter(o => o.status === "delivered" && !o.proofHidden && (o.hasProof || o.deliveredBy === "shop"))
     .sort((a, b) => String(b.deliveredAt || "").localeCompare(String(a.deliveredAt || "")) || (b.createdAt || 0) - (a.createdAt || 0));
   return (
     <div>
       <h1 style={{ fontSize: 22, fontWeight: 900, color: C.text, margin: "0 0 14px" }}>Yetkazish tasdiqlari 🚚 <span style={{ fontSize: 13, color: C.textSub, fontWeight: 700 }}>({list.length} ta)</span></h1>
+      {list.length > 0 && <div style={{ marginBottom: 12 }}><Btn small ghost color={C.red} onClick={async () => { if (!(await msmConfirm(`Hamma ${list.length} ta yetkazish tasdig'i (rasm va imzo) o'chirilsinmi? Buyurtmalarning o'zi qoladi.`))) return; try { for (const o of list) await removeProof(o); msmToast("Tozalandi", "ok"); } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); } }}>🗑 Hammasini tozalash</Btn></div>}
       {!list.length && <div style={{ textAlign: "center", padding: 60, color: C.textMuted }}><div style={{ fontSize: 48, marginBottom: 10 }}>📭</div><p style={{ margin: 0 }}>Hali tasdiqlangan yetkazish yo'q</p></div>}
       {list.slice(0, shown).map(o => (
         <Card key={o._key} style={{ marginBottom: 12 }}>
@@ -6522,7 +6530,10 @@ function DeliveriesPage({ orders }) {
               <p style={{ margin: "0 0 2px", fontWeight: 800, fontSize: 15, color: C.text }}>{o.customer}</p>
               <p style={{ margin: 0, fontSize: 12, color: C.textSub }}>{o.id}{o.agent ? " · 👤 " + o.agent : ""}{o.deliveredAt ? " · 🕒 " + fmtDateTime(o.deliveredAt) : ""}</p>
             </div>
-            <p style={{ margin: 0, fontWeight: 900, fontSize: 15, color: C.primary }}>{fmt(o.total)} so'm</p>
+            <div style={{ textAlign: "right" }}>
+              <p style={{ margin: "0 0 6px", fontWeight: 900, fontSize: 15, color: C.primary }}>{fmt(o.total)} so'm</p>
+              <Btn small ghost color={C.red} onClick={async () => { if (!(await msmConfirm("Bu yetkazish tasdig'i (rasm va imzo) o'chirilsinmi? Buyurtmaning o'zi qoladi."))) return; try { await removeProof(o); msmToast("O'chirildi", "ok"); } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); } }}>🗑 O'chirish</Btn>
+            </div>
           </div>
           <DeliveryProofView order={o} defaultOpen />
         </Card>
