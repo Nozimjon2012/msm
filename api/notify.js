@@ -7,7 +7,7 @@ const KIND = { processing: "approved", approved: "approved", delivered: "deliver
 
 function textFor(kind, o) {
   const head = `№ ${o.id || ""}\n💰 Jami: ${fmt(o.total)} so'm`;
-  if (kind === "approved") return `✅ Buyurtmangiz qabul qilindi\n${head}\nTez orada yetkazib beramiz 🚚`;
+  if (kind === "approved") return `✅ Buyurtmangiz qabul qilindi\n${head}\nTez orada yetkazib beramiz 🚚\nBuyurtmani olgach, pastdagi tugmani bosing.`;
   if (kind === "delivered") {
     const debt = Number(o.nasiya || 0);
     return `🚚 Buyurtmangiz yetkazildi!\n${head}` +
@@ -44,8 +44,9 @@ export default async function handler(req, res) {
 
     await dbPatch(`orders/${key}/notified`, { [kind]: Date.now() });
     const text = textFor(kind, o);
+    const extra = kind === "approved" ? { reply_markup: { inline_keyboard: [[{ text: "✅ Buyurtmani oldim", callback_data: "got:" + key }]] } } : {};
     let sent = 0;
-    for (const id of ids) { try { const r = await say(id, text); if (r && r.ok) sent++; } catch {} }
+    for (const id of ids) { try { const r = await say(id, text, extra); if (r && r.ok) sent++; } catch {} }
     res.status(200).json({ ok: true, sent });
   } catch (e) {
     res.status(500).json({ ok: false });

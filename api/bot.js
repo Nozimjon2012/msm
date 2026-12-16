@@ -351,6 +351,27 @@ async function onCallback(cq) {
   if (data === "cart") { await answer(); await showCart(chatId, chat); return; }
   if (data === "clr") { await dbSet(`botChats/${chat.chatId}/cart`, null); await answer("Savat tozalandi"); await say(chatId, "🗑 Savat tozalandi."); return; }
   if (data === "ok") { await answer(); await placeOrder(chatId, chat); return; }
+  if (data.startsWith("got:")) {
+    // Do'kon "Buyurtmani oldim" tugmasini bosdi: buyurtma yetkazilgan deb belgilanadi (agent ilovada ham belgilashi mumkin)
+    const key = data.slice(4);
+    const o = await dbGet(`orders/${key}`);
+    if (!o) { await answer("Buyurtma topilmadi"); return; }
+    let mine = String(o.tgChatId || "") === String(chatId);
+    if (!mine && o.clientKey) mine = !!(await dbGet(`clients/${o.clientKey}/telegramChats/${chatId}`));
+    if (!mine) { await answer("Bu buyurtma sizniki emas"); return; }
+    const hideBtn = () => tg("editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } });
+    if (o.status === "delivered") { await hideBtn(); await answer("Bu buyurtma allaqachon yetkazilgan deb belgilangan ✅"); return; }
+    if (o.status === "cancelled" || o.status === "canceled") { await hideBtn(); await answer("Bu buyurtma bekor qilingan"); return; }
+    if (o.status !== "processing" && o.status !== "approved") { await answer("Buyurtma hali tasdiqlanmagan"); return; }
+    await dbPatch(`orders/${key}`, { status: "delivered", deliveredBy: "shop", deliveredAt: new Date().toISOString(), deliveredByChat: String(chatId) });
+    await dbPatch(`orders/${key}/notified`, { delivered: Date.now() });
+    await hideBtn();
+    await answer("Rahmat!");
+    await say(chatId, `✅ Rahmat! Buyurtma qabul qilingani qayd etildi.\n№ ${o.id || ""}`);
+    const admins = env("ADMIN_CHAT_IDS").split(",").map(s => s.trim()).filter(Boolean);
+    for (const a of admins) { try { await say(a, `✅ ${o.customer || "Do'kon"} buyurtmani oldi (№ ${o.id || ""}) — Telegram orqali tasdiqladi`); } catch {} }
+    return;
+  }
   if (data.startsWith("pick:")) {
     const key = data.slice(5);
     const c = await dbGet(`clients/${key}`);

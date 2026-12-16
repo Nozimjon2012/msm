@@ -6459,6 +6459,7 @@ function DeliveryProofView({ order }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [zoom, setZoom] = useState(null);
+  if (order.deliveredBy === "shop") return <p style={{ margin: "6px 0 0", fontSize: 12, color: C.green, fontWeight: 700 }}>🏪 Do'kon Telegram orqali qabul qilganini tasdiqladi{order.deliveredAt ? " · " + fmtDateTime(order.deliveredAt) : ""}</p>;
   if (!order.hasProof) return null;
   const load = async () => {
     if (open) { setOpen(false); return; }
