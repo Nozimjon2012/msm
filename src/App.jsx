@@ -5350,6 +5350,62 @@ function XarajatPage({ user, isAdmin }) {
 }
 
 // ─── SKLAD ──────────────────────────────────────────────────────────
+function SkladRestoreCard({ skladProds, skladLog }) {
+  const [open, setOpen] = useState(false);
+  const [vals, setVals] = useState({});
+  const [busy, setBusy] = useState("");
+  const have = new Set((skladProds || []).map(p => (p.name || "").trim().toLowerCase()));
+  const byName = {};
+  for (const l of (skladLog || [])) {
+    const nm = (l.name || "").trim();
+    if (!nm) continue;
+    const k = nm.toLowerCase();
+    (byName[k] = byName[k] || { name: nm, entries: [] }).entries.push(l);
+  }
+  const missing = Object.entries(byName).filter(([k]) => !have.has(k)).map(([k, g]) => {
+    const e = g.entries; // eng yangisi birinchi
+    const withNew = e.find(x => x.newStock != null);
+    const base = withNew ? Number(withNew.newStock) || 0 : 0;
+    const after = e.filter(x => x.type === "kirim" && x.newStock == null && (!withNew || (x.time || 0) > (withNew.time || 0))).reduce((s, x) => s + (Number(x.qty) || 0), 0);
+    return { key: k, name: g.name, stock: base + after, unit: (e.find(x => x.unit) || {}).unit || "blok", cost: Number((e.find(x => Number(x.costPrice) > 0) || {}).costPrice) || 0 };
+  }).sort((x, y) => x.name.localeCompare(y.name));
+  if (!missing.length) return null;
+  const setV = (k, f, v) => setVals({ ...vals, [k]: { ...(vals[k] || {}), [f]: v } });
+  const restore = async (m) => {
+    const v = vals[m.key] || {};
+    const price = Number(v.price) || 0;
+    const stock = v.stock !== undefined && v.stock !== "" ? Number(v.stock) : m.stock;
+    setBusy(m.key);
+    try {
+      await push(ref(db, "sklad"), { name: m.name, costPrice: m.cost, price, weight: 0, unit: m.unit, qty: stock, stock, minStock: 10, createdAt: ymdLocal(), restored: true });
+      msmToast(price > 0 ? m.name + " tiklandi" : m.name + " tiklandi. Narx qo'yilmaguncha mijozlarga chiqmaydi", price > 0 ? "ok" : "info");
+    } catch { msmToast("Xatolik, qayta urinib ko'ring", "error"); }
+    setBusy("");
+  };
+  const mi = { padding: "7px 10px", borderRadius: 8, border: `1.5px solid ${C.border}`, fontSize: 13, outline: "none", color: C.text, background: "#fff", fontFamily: "inherit", width: 110, boxSizing: "border-box" };
+  return (
+    <Card style={{ marginBottom: 14, background: C.yellowBg, border: `1.5px solid ${C.yellow}` }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div>
+          <p style={{ margin: 0, fontWeight: 800, fontSize: 14, color: C.text }}>⚠️ Logda bor, skladda yo'q mahsulotlar: {missing.length} ta</p>
+          <p style={{ margin: "2px 0 0", fontSize: 12, color: C.textSub }}>Ular ilova va botda chiqmaydi. Tiklab, sotuv narxini qo'ying.</p>
+        </div>
+        <Btn small onClick={() => setOpen(!open)}>{open ? "Yopish" : "Ko'rish va tiklash"}</Btn>
+      </div>
+      {open && missing.map(m => (
+        <div key={m.key} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "10px 0", borderTop: `1px solid ${C.border}`, marginTop: 10 }}>
+          <div style={{ flex: 1, minWidth: 140 }}>
+            <p style={{ margin: 0, fontWeight: 700, fontSize: 13, color: C.text }}>{m.name}</p>
+            <p style={{ margin: 0, fontSize: 11, color: C.textSub }}>{m.unit}{m.cost ? " · xarid " + fmt(m.cost) : ""}</p>
+          </div>
+          <input type="number" placeholder="Sotuv narxi" value={(vals[m.key] || {}).price || ""} onChange={e => setV(m.key, "price", e.target.value)} style={mi} />
+          <input type="number" placeholder={"Qoldiq: " + m.stock} value={(vals[m.key] || {}).stock || ""} onChange={e => setV(m.key, "stock", e.target.value)} style={{ ...mi, width: 100 }} />
+          <Btn small color={C.green} onClick={() => restore(m)} disabled={busy === m.key}>{busy === m.key ? "..." : "♻️ Tiklash"}</Btn>
+        </div>
+      ))}
+    </Card>
+  );
+}
 function SkladPage({ clients, products, orders }) {
   const [selType, setSelType] = useState("incoming");
   const [showForm, setShowForm] = useState(false);
@@ -5473,6 +5529,7 @@ function SkladPage({ clients, products, orders }) {
         <h1 style={{ fontSize:20, fontWeight:900, color:C.text, margin:0 }}>🏭 Sklad</h1>
         <Btn small onClick={()=>setShowForm(!showForm)}>{showForm?"Bekor":"+ Mahsulot qo'shish"}</Btn>
       </div>
+      <SkladRestoreCard skladProds={skladProds} skladLog={skladLog} />
 
       {showForm && (
         <Card style={{ marginBottom:14, background:"#F0F7FF", border:`1.5px solid ${C.primary}44` }}>
